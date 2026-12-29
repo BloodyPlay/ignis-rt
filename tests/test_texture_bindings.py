@@ -7,6 +7,10 @@ from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+# Keep NumPy's native modules loaded when patch.dict restores sys.modules.
+# Individual viewport tests can load a second isolated copy of the engine.
+import numpy  # noqa: F401
+
 
 def load_engine():
     # Bypass add-on registration, but exercise the actual export and live-update code.
