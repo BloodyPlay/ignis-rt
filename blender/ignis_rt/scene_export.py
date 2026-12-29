@@ -5,6 +5,12 @@ import os
 import struct
 import numpy as np
 
+
+def _export_log_path():
+    from . import get_log_path
+    return get_log_path()
+
+
 # Blender Z-up → Vulkan Y-up conversion (applied to positions, normals, transforms)
 # Swaps Y↔Z, negates new Z:  x' = x,  y' = z,  z' = -y
 def _bake_sky_texture(sky_node, width=256, height=128):
@@ -493,7 +499,7 @@ def _export_particle_hair(eval_obj, particle_system, depsgraph):
 
     import os
     try:
-        with open(os.path.join(os.path.expanduser("~"), "ignis-rt.log"), "a") as _lf:
+        with open(_export_log_path(), "a") as _lf:
             _lf.write(f"[ignis-hair] '{eval_obj.name}': {n_parents} parents + "
                       f"{S - n_parents} children = {S} strands, "
                       f"root_r={root_radius:.5f} tip_f={tip_factor:.2f}\n")
@@ -655,13 +661,13 @@ def export_meshes(depsgraph):
         _walk_layer_collections(depsgraph.view_layer.layer_collection)
     except Exception as _e:
         import os
-        with open(os.path.join(os.path.expanduser("~"), "ignis-rt.log"), "a") as _lf:
+        with open(_export_log_path(), "a") as _lf:
             _lf.write(f"[ignis-export] ERROR walking layer_collections: {_e}\n")
 
     # Log what we found
     import os
     try:
-        with open(os.path.join(os.path.expanduser("~"), "ignis-rt.log"), "a") as _lf:
+        with open(_export_log_path(), "a") as _lf:
             _lf.write(f"[ignis-export] Hidden by collection: {len(hidden_by_collection)} objects\n")
             if hidden_by_collection:
                 for name in sorted(hidden_by_collection)[:10]:
@@ -789,7 +795,7 @@ def export_meshes(depsgraph):
                     import os as _os_vc2
                     try:
                         avg = vcols.mean(axis=0)
-                        with open(_os_vc2.path.join(_os_vc2.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
+                        with open(_export_log_path(), "a") as _f:
                             _f.write(f"[ignis-vcol] '{obj.name}' mesh '{mesh.name}': HAS vertex colors — avg=({avg[0]:.3f},{avg[1]:.3f},{avg[2]:.3f},{avg[3]:.3f})\n")
                     except: pass
                 except Exception:
@@ -797,7 +803,7 @@ def export_meshes(depsgraph):
             if not _has_vcols:
                 import os as _os_vc
                 try:
-                    with open(_os_vc.path.join(_os_vc.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
+                    with open(_export_log_path(), "a") as _f:
                         _f.write(f"[ignis-vcol] '{obj.name}' mesh '{mesh.name}': NO vertex colors — using white default\n")
                 except: pass
 
@@ -907,49 +913,11 @@ def export_meshes(depsgraph):
                 })
                 import os
                 try:
-                    with open(os.path.join(os.path.expanduser("~"), "ignis-rt.log"), "a") as _lf:
+                    with open(_export_log_path(), "a") as _lf:
                         _lf.write(f"[ignis-export] Hair '{hair_key}': {hair_mesh['tri_count']} tris from {len(ps.particles)} strands\n")
                         _lf.flush()
                 except Exception:
                     pass
-
-    # Dump ALL instances to file for ghost mesh diagnosis
-    import os
-    try:
-        _dump_path = os.path.join(os.path.expanduser("~"), "ignis-instances.txt")
-        with open(_dump_path, "w") as _df:
-            _df.write(f"Total: {len(unique_meshes)} meshes, {len(instances)} instances\n\n")
-            for idx, inst in enumerate(instances):
-                t = inst["transform_3x4"]
-                _df.write(f"[{idx:3d}] mesh='{inst['mesh_key']}' "
-                          f"hide_vp={inst.get('hide_viewport',False)} hide_r={inst.get('hide_render',False)} "
-                          f"vis_cam={inst.get('visible_camera','?')} "
-                          f"pos=({t[3]:.2f}, {t[7]:.2f}, {t[11]:.2f})\n")
-    except Exception:
-        pass
-
-    # Log instance stats + check for duplicate transforms (ghost mesh diagnosis)
-    import os
-    _log_path = os.path.join(os.path.expanduser("~"), "ignis-rt.log")
-    try:
-        from collections import Counter
-        key_counts = Counter(i["mesh_key"] for i in instances)
-        dupes = {k: v for k, v in key_counts.items() if v > 1}
-        if dupes:
-            with open(_log_path, "a") as _lf:
-                _lf.write(f"[ignis-export] Instanced objects ({len(dupes)} unique, {sum(dupes.values())} instances):\n")
-                for k, v in sorted(dupes.items(), key=lambda x: -x[1])[:10]:
-                    _lf.write(f"  '{k}' x{v}\n")
-                # Log transforms for instanced "Small Windows" or similar
-                for k in list(dupes.keys())[:3]:
-                    _lf.write(f"  Transforms for '{k}':\n")
-                    for inst in instances:
-                        if inst["mesh_key"] == k:
-                            t = inst["transform_3x4"]
-                            _lf.write(f"    pos=({t[3]:.2f}, {t[7]:.2f}, {t[11]:.2f})\n")
-                _lf.flush()
-    except Exception:
-        pass
 
     return unique_meshes, instances, obj_to_mesh_key, hidden_by_collection
 
@@ -1575,7 +1543,7 @@ def export_world_hdri(depsgraph):
     _needs_bake = _world_needs_baking(world)
     import os as _wos
     try:
-        with open(_wos.path.join(_wos.path.expanduser("~"), "ignis-rt.log"), "a") as _wf:
+        with open(_export_log_path(), "a") as _wf:
             _node_types = [n.type for n in world.node_tree.nodes] if world.node_tree else []
             _wf.write(f"[ignis-world] World='{world.name}' needs_bake={_needs_bake} nodes={_node_types}\n")
     except Exception:
@@ -1588,7 +1556,7 @@ def export_world_hdri(depsgraph):
                 return result
         except Exception as e:
             try:
-                with open(_wos.path.join(_wos.path.expanduser("~"), "ignis-rt.log"), "a") as _wf:
+                with open(_export_log_path(), "a") as _wf:
                     import traceback
                     _wf.write(f"[ignis-world] Bake FAILED: {e}\n{traceback.format_exc()}\n")
             except Exception:
@@ -1690,7 +1658,7 @@ def export_sun(depsgraph):
     """
     # --- 1. Try explicit SUN light ---
     for obj in depsgraph.objects:
-        if obj.type != 'LIGHT':
+        if obj.type != 'LIGHT' or obj.hide_viewport or obj.hide_get():
             continue
         light = obj.data
         if light.type != 'SUN':
@@ -1880,7 +1848,7 @@ def export_lights(depsgraph):
     """
     lights = []
     for obj in depsgraph.objects:
-        if obj.type != 'LIGHT':
+        if obj.type != 'LIGHT' or obj.hide_viewport or obj.hide_get():
             continue
         light = obj.data
         if light.type == 'SUN':
@@ -3051,7 +3019,7 @@ class _NodeVmCompiler:
             attr_type = getattr(from_node, 'attribute_type', 'GEOMETRY')
             import os as _os_attr
             try:
-                with open(_os_attr.path.join(_os_attr.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
+                with open(_export_log_path(), "a") as _f:
                     _f.write(f"[ignis-attr] '{from_node.name}': type={attr_type} name='{attr_name}'\n")
             except: pass
             self._emit(_OP_LOAD_VERTEX_COLOR, dst)
@@ -3925,6 +3893,7 @@ _GPU_MATERIAL_VM = struct.Struct('<' + 'I' * 516)
 _GPU_MATERIAL_SIZE = _GPU_MATERIAL_BASE.size + _GPU_MATERIAL_VM.size  # 140 + 2064 = 2204
 
 _NO_TEX = 0xFFFFFFFF
+MAX_TEXTURE_DESCRIPTORS = 1024  # binding 5 in vk_rt_pipeline.cpp, including HDRI
 _MAT_FLAG_HAIR = 32
 _MAT_FLAG_DIFFUSE_SCENE_LINEAR = 64
 _MAT_FLAG_THIN_TRANSMISSION = 128
@@ -4561,10 +4530,6 @@ def _bake_ramp_into_pixels(image, ramp_elements, as_half_float=False):
     return (np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
 
 
-_IMAGE_CACHE_VERSION = 2
-_image_bytes_cache = {}  # (image pointer, export mode, color-space signature, cache version) → bytes
-
-
 def _srgb_to_linear_np(rgb):
     rgb = np.maximum(rgb, 0.0)
     return np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
@@ -4608,15 +4573,22 @@ def _convert_pixels_to_scene_linear(image, px):
             processor.apply(desc)
             return flat.reshape(out.shape)
     except Exception as exc:
-        _log(f"Scene-linear texture conversion fallback for '{image.name}' ({cs_name}): {exc}")
+        print(f"[ignis-rt] Scene-linear conversion fallback for '{image.name}' ({cs_name}): {exc}")
 
     return out
 
 
-def _image_cache_key(image, export_mode):
+def image_identity(image):
+    """Use the original data block even when the dependency graph re-evaluates it."""
+    original = getattr(image, "original", None) or image
+    return original.as_pointer(), getattr(original, "session_uid", None)
+
+
+def texture_binding_key(image, export_mode, ramp_elements=()):
+    """Identify a GPU texture without reading pixels or retaining Blender objects."""
     cs = getattr(image, "colorspace_settings", None)
     return (
-        image.as_pointer(),
+        image_identity(image),
         export_mode,
         getattr(cs, "name", ""),
         bool(getattr(cs, "is_data", False)),
@@ -4624,8 +4596,15 @@ def _image_cache_key(image, export_mode):
         int(image.size[1]),
         getattr(image, "filepath_raw", ""),
         bool(image.packed_file),
-        _IMAGE_CACHE_VERSION,
+        getattr(image, "alpha_mode", ""),
+        getattr(image, "source", ""),
+        tuple(ramp_elements),
     )
+
+
+def texture_bindings(textures):
+    """Descriptor order matters because material and VM instructions use indices."""
+    return tuple(tex["binding_key"] for tex in textures)
 
 
 def _get_image_bytes(image, export_mode="file"):
@@ -4639,10 +4618,8 @@ def _get_image_bytes(image, export_mode="file"):
     - source/blender/imbuf/intern/util_gpu.cc
       keeps non-data textures in float formats when exact scene-linear values are needed.
     """
-    cache_key = _image_cache_key(image, export_mode)
-    if cache_key in _image_bytes_cache:
-        return _image_bytes_cache[cache_key]
-
+    # export_materials already deduplicates textures. A process-wide byte cache
+    # would keep old pixels after repainting or reloading a file in place.
     import os
     import bpy
 
@@ -4658,7 +4635,7 @@ def _get_image_bytes(image, export_mode="file"):
             px = px[::-1].copy()
             data = px.astype(np.float16).tobytes()
     else:
-        if image.packed_file:
+        if image.packed_file and not getattr(image, "is_dirty", False):
             raw = bytes(image.packed_file.data)
             if raw[:4] == b'\x89PNG' or raw[:3] == b'\xff\xd8\xff' or raw[:2] == b'BM':
                 data = raw
@@ -4694,8 +4671,6 @@ def _get_image_bytes(image, export_mode="file"):
             _png_chunk(buf, b'IEND', b'')
             data = buf.getvalue()
 
-    if data is not None:
-        _image_bytes_cache[cache_key] = data
     return data
 
 
@@ -5617,15 +5592,27 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
         scene_linear_export = (color_ramp_node is not None) or (not is_data)
         export_mode = "scene_linear_f16" if scene_linear_export else "file"
 
-        ramp_id = f"__ramp_{id(color_ramp_node)}" if color_ramp_node else ""
-        key = f"{image.name}{ramp_id}__{export_mode}"
-        if key in texture_registry:
-            return texture_registry[key]["index"]
         if image.size[0] == 0 or image.size[1] == 0:
             return _NO_TEX
+        ramp_elements = ()
+        if color_ramp_node:
+            ramp_elements = tuple(
+                (e.position, tuple(e.color)) for e in color_ramp_node.color_ramp.elements
+            )
+        key = texture_binding_key(image, export_mode, ramp_elements)
+        if key in texture_registry:
+            return texture_registry[key]["index"]
         idx = len(textures_list)
+        if idx >= MAX_TEXTURE_DESCRIPTORS:
+            # The native descriptor update clamps to this limit. Never encode
+            # an out-of-range index in material data or node VM instructions.
+            if existing_mapping is None and len(texture_registry) == idx:
+                print("[ignis-rt] Texture descriptor limit reached. Additional images will be skipped.")
+            texture_registry[key] = {"index": _NO_TEX}
+            return _NO_TEX
         entry = {
             "index": idx,
+            "binding_key": key,
             "name": image.name + (" [ramp]" if color_ramp_node else ""),
             "data": None,
             "image_ref": image,
@@ -5634,12 +5621,8 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
             "export_mode": export_mode,
             "scene_linear_export": scene_linear_export,
         }
-        if color_ramp_node:
-            ramp = color_ramp_node.color_ramp
-            entry["ramp_elements"] = [
-                (e.position, (e.color[0], e.color[1], e.color[2], e.color[3]))
-                for e in ramp.elements
-            ]
+        if ramp_elements:
+            entry["ramp_elements"] = ramp_elements
         texture_registry[key] = entry
         textures_list.append(entry)
         return idx
@@ -5649,21 +5632,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
         data = _pack_gpu_material()
         buf = (ctypes.c_uint8 * len(data))(*data)
         return buf, {}, []
-
-    # Dump material order to file for debugging
-    import os
-    try:
-        with open(os.path.join(os.path.expanduser("~"), "ignis-mat-order.txt"), "w") as _mf:
-            _mf.write(f"Material buffer order ({len(mat_list)} materials):\n")
-            for _mi, _mm in enumerate(mat_list):
-                _mn = _mm.name if _mm else "None (default)"
-                _lib = f" [{_mm.library.filepath}]" if _mm and _mm.library else ""
-                _mf.write(f"  [{_mi:3d}] {_mn}{_lib}\n")
-            _mf.write(f"\nmat_name_to_index:\n")
-            for _mk, _mv in sorted(mat_name_to_index.items(), key=lambda x: x[1]):
-                _mf.write(f"  [{_mv:3d}] {_mk}\n")
-    except Exception:
-        pass
 
     # Pack each material (with per-material timing for bottleneck detection)
     import time as _time
@@ -5727,6 +5695,12 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
         volume_blackbody = 0.0
         volume_temperature = 1000.0
 
+        # A material with no node tree must never inherit the preceding
+        # material's compiled shader or its texture references.
+        principled_node = None
+        _mix_shader_resolved = False
+        _original_surface_node = None
+        _add_shader_emission_node = None
         if mat.use_nodes and mat.node_tree:
             # Check for Volume node on Volume input (follow MIX_SHADER)
             volume_node = _find_volume_shader(mat.node_tree)
@@ -6032,10 +6006,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
                     }
 
             # ALWAYS resolve from Material Output first (correct shader chain)
-            principled_node = None
-            _mix_shader_resolved = False  # When True, don't overwrite blended props
-            _original_surface_node = None  # Preserved for VM Mix Shader compilation
-            _add_shader_emission_node = None  # Emission node from Add Shader (for VM)
             surface_node = _find_surface_shader(mat.node_tree)
             # Volume-only: Surface input empty but Volume input connected
             if surface_node is None and (flags & 4) != 0:
@@ -6056,15 +6026,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
                         break
             if surface_node and surface_node.type == 'MIX_SHADER':
                 _original_surface_node = surface_node
-            # Debug: log what Material Output points to
-            import os as _os2
-            try:
-                with open(_os2.path.join(_os2.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
-                    _stype = surface_node.type if surface_node else "None"
-                    _sname = surface_node.name if surface_node else "N/A"
-                    _f.write(f"[ignis-chain] '{mat.name}': MatOutput->Surface = {_stype} ({_sname})\n")
-            except: pass
-
             # Follow chain from Material Output → Surface
             _follow_depth = 0
             while surface_node is not None and _follow_depth < 8:
@@ -6094,13 +6055,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
                     if 'hair_radial_roughness' in props: hair_radial_roughness = props['hair_radial_roughness']
                     if props.get('hair_material', False): flags |= _MAT_FLAG_HAIR
                     _mix_shader_resolved = True
-                    import os
-                    try:
-                        with open(os.path.join(os.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
-                            _f.write(f"[ignis-mix] '{mat.name}': Mix Shader resolved — "
-                                     f"color=({base_color[0]:.3f},{base_color[1]:.3f},{base_color[2]:.3f}) "
-                                     f"rough={roughness:.2f} metal={metallic:.2f} spec={specular_level:.4f} tp={transparent_prob:.2f}\n")
-                    except: pass
                     # Find the BEST Principled BSDF for VM compilation.
                     # Prefer the shader with linked inputs (textures/nodes) over
                     # simple constants, since the VM adds value for per-pixel evaluation.
@@ -6428,48 +6382,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
         if principled_node is not None or _vm_surface is not None:
             vm_code = _compile_node_vm(principled_node, _register_image, surface_node=_vm_surface, emission_node=_vm_emission)
             if vm_code:
-                mat_key_name = mat.name if mat else "?"
-                print(f"[ignis-vm] '{mat_key_name}': compiled {len(vm_code)} instructions")
-                # Dump VM instructions + Group internals for debugging
-                import os as _os3
-                try:
-                    _opnames = {0x01:'SAMPLE_TEX',0x10:'UV_TRANSFORM',0x11:'UV_ROTATE',
-                        0x20:'MIX',0x21:'MIX_REG',0x22:'MULTIPLY',0x2B:'HUE_SAT',
-                        0x41:'MATH_ADD',0x42:'MATH_MUL',0x49:'MATH_SUB',
-                        0x60:'LOAD_CONST',0x61:'LOAD_SCALAR',
-                        0x62:'LOAD_WORLD_POS',0x80:'TEX_NOISE',0x93:'NOISE_BUMP',
-                        0x95:'OBJECT_RANDOM',
-                        0xEF:'OUTPUT_UV',0xF0:'OUTPUT_COLOR',0xF1:'OUTPUT_ROUGH',
-                        0xF2:'OUTPUT_METAL',0xF3:'OUTPUT_EMISSION',0xF4:'OUTPUT_ALPHA',
-                        0xF8:'OUTPUT_BUMP'}
-                    with open(_os3.path.join(_os3.path.expanduser("~"), "ignis-rt.log"), "a") as _f:
-                        _f.write(f"[ignis-vm-dump] '{mat_key_name}' ({len(vm_code)} instrs):\n")
-                        for _i, _instr in enumerate(vm_code):
-                            _op = _instr[0] & 0xFF
-                            _opn = _opnames.get(_op, f'0x{_op:02X}')
-                            _dst = (_instr[0] >> 8) & 0x1F
-                            _srcA = (_instr[0] >> 16) & 0x1F
-                            _f.write(f"  [{_i:2d}] {_opn} dst=R[{_dst}] srcA=R[{_srcA}]\n")
-                        # Dump Group internal tree if Mix Shader
-                        if _vm_surface and _vm_surface.type == 'MIX_SHADER':
-                            for si in (1, 2):
-                                sinp = _vm_surface.inputs[si] if len(_vm_surface.inputs) > si else None
-                                if sinp and sinp.is_linked:
-                                    sn = sinp.links[0].from_node
-                                    if sn.type == 'GROUP' and sn.node_tree:
-                                        _f.write(f"  [Group '{sn.name}' internal tree]:\n")
-                                        for gn in sn.node_tree.nodes:
-                                            _f.write(f"    {gn.type}: '{gn.name}'\n")
-                                            for gi in gn.inputs:
-                                                lnk = f" <- {gi.links[0].from_node.name}:{gi.links[0].from_socket.name}" if gi.is_linked else ""
-                                                gv = ""
-                                                if not gi.is_linked:
-                                                    try:
-                                                        v = gi.default_value
-                                                        gv = f" = {v:.4f}" if not hasattr(v, '__len__') else f" = ({','.join(f'{x:.3f}' for x in v)})"
-                                                    except: pass
-                                                _f.write(f"      in: '{gi.name}'{gv}{lnk}\n")
-                except: pass
                 # Only disable legacy UV scale when VM emits UV transforms
                 # (OP_OUTPUT_UV = 0xEF). Otherwise legacy scale is still needed.
                 if any((instr[0] & 0xFF) == 0xEF for instr in vm_code):
@@ -6481,50 +6393,6 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
                     transparent_prob = 0.0
                     flags |= 1  # enable alpha_test
                     alpha = 1.0  # let VM alpha be sole factor
-
-        # Log material to file — dump full node tree for the selected object's material
-        import os
-        _mat_log_path = os.path.join(os.path.expanduser("~"), "ignis-rt.log")
-        try:
-            # Get the active object's material name for detailed logging
-            _selected_mat = None
-            try:
-                import bpy
-                _sel_obj = bpy.context.active_object
-                if _sel_obj and _sel_obj.active_material:
-                    _selected_mat = _sel_obj.active_material.name
-            except Exception:
-                pass
-
-            with open(_mat_log_path, "a") as _mf:
-                _vm_tag = f" vm={len(vm_code)}instr" if vm_code else " vm=none"
-                _mf.write(f"[ignis-mat] '{mat.name}': color=({base_color[0]:.3f},{base_color[1]:.3f},{base_color[2]:.3f}) "
-                          f"rough={roughness:.2f} metal={metallic:.2f} trans={transmission:.2f} ior={ior:.2f} "
-                          f"emit=({emission[0]:.3f},{emission[1]:.3f},{emission[2]:.3f})*{emission_strength:.2f} "
-                          f"diffTex={diffuse_tex} normTex={normal_tex} normStr={normal_strength:.2f} "
-                          f"emitTex={emission_tex} flags={flags} tp={transparent_prob:.2f}"
-                          f" uvScale=({uv_scale_x:.2f},{uv_scale_y:.2f}){_vm_tag}\n")
-                # Dump full node tree only for the selected material
-                if mat.use_nodes and mat.node_tree and _selected_mat and mat.name == _selected_mat:
-                    _mf.write(f"  [node-tree] '{mat.name}' (selected):\n")
-                    for node in mat.node_tree.nodes:
-                        _mf.write(f"    node: '{node.name}' type={node.type}\n")
-                        for inp in node.inputs:
-                            linked = f" <- {inp.links[0].from_node.name}:{inp.links[0].from_socket.name}" if inp.is_linked else ""
-                            val = ""
-                            if not inp.is_linked:
-                                try:
-                                    v = inp.default_value
-                                    if hasattr(v, '__len__'):
-                                        val = f" = ({', '.join(f'{x:.3f}' for x in v)})"
-                                    else:
-                                        val = f" = {v:.4f}"
-                                except:
-                                    val = ""
-                            _mf.write(f"      in: '{inp.name}'{val}{linked}\n")
-                _mf.flush()
-        except Exception:
-            pass
 
         if diffuse_tex != _NO_TEX and diffuse_tex < len(textures_list):
             if textures_list[diffuse_tex].get("scene_linear_export", False):
@@ -6581,7 +6449,7 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
         _mat_dt = _time.perf_counter() - _mat_t0
         if _mat_dt > 0.1:  # Log slow materials (>100ms)
             import os
-            _log_path = os.path.join(os.path.expanduser("~"), "ignis-rt.log")
+            _log_path = _export_log_path()
             try:
                 with open(_log_path, "a") as _lf:
                     _lf.write(f"[ignis-mat] SLOW: '{mat.name}' took {_mat_dt:.3f}s ({_mat_idx+1}/{_mat_total})\n")
@@ -6589,5 +6457,5 @@ def export_materials(depsgraph, hidden_objects=None, existing_mapping=None):
             except Exception:
                 pass
 
-    buf = (ctypes.c_uint8 * len(all_bytes))(*all_bytes)
+    buf = (ctypes.c_uint8 * len(all_bytes)).from_buffer_copy(all_bytes)
     return buf, mat_name_to_index, textures_list

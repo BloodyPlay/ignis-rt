@@ -27,7 +27,7 @@ class IgnisRTPreferences(bpy.types.AddonPreferences):
 
     log_directory: StringProperty(
         name="Log Directory",
-        description="Directory for ignis-rt.log output (leave empty for user home)",
+        description="Directory for ignis-rt.log output (leave empty for Blender config)",
         subtype='DIR_PATH',
         default="",
     )
@@ -57,7 +57,7 @@ def get_log_path():
     if prefs:
         log_dir = prefs.preferences.log_directory
     if not log_dir:
-        log_dir = os.path.expanduser("~")
+        log_dir = bpy.utils.user_resource("CONFIG", path="ignis_rt", create=True)
     return os.path.join(bpy.path.abspath(log_dir), "ignis-rt.log")
 
 
@@ -103,6 +103,8 @@ def get_base_path():
 
 def _tag_redraw(self, context):
     """Tag all 3D viewports for redraw when a property changes."""
+    if not context or not context.screen:
+        return
     for area in context.screen.areas:
         if area.type == 'VIEW_3D':
             area.tag_redraw()
@@ -114,13 +116,33 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
     # (Sky & Lighting removed — sun/ambient/sky now come from Blender World settings)
 
     # -- Quality --
+    interactive: BoolProperty(
+        name="Interactive Sampling", default=True,
+        description="Use one sample and two bounces during navigation, editing and playback",
+        update=_tag_redraw,
+    )
+    settle_delay: FloatProperty(
+        name="Refine After", default=0.25, min=0.0, max=2.0, subtype='TIME',
+        description="Seconds of stillness before the full sampling settings are restored",
+        update=_tag_redraw,
+    )
+    display_limit: EnumProperty(
+        name="Longest Edge",
+        items=[('1280', "1280 px", "For complex scenes or limited GPU memory"),
+               ('1600', "1600 px", "Reduced display resolution"),
+               ('1920', "1920 px", "Limit large viewports to 1920 pixels"),
+               ('0', "Full Viewport", "Use the viewport size without a limit")],
+        default='1920', options=set(),
+        description="Maximum output size before display scaling. Rebuilds the renderer",
+        update=_tag_redraw,
+    )
     max_bounces: IntProperty(
         name="Max Bounces", default=2, min=2, max=8,
         description="Path tracing bounces (2=one GI bounce, higher=better indirect lighting)",
         update=_tag_redraw,
     )
     samples_per_pixel: IntProperty(
-        name="Samples/Pixel", default=1, min=1, max=10,
+        name="Samples/Pixel", default=2, min=1, max=10,
         description="Samples per pixel per frame (1-3=realtime, 4-6=quality, 8-10=offline)",
         update=_tag_redraw,
     )
@@ -164,7 +186,7 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
             ('5', "Ultra Quality", "1.3x upscaling — may not be available on all GPUs"),
             ('6', "DLAA", "Native resolution — no upscaling, AI anti-aliasing only"),
         ],
-        default='4',
+        default='3', options=set(), update=_tag_redraw,
     )
     dlss_rr_enabled: BoolProperty(
         name="Ray Reconstruction",
@@ -195,14 +217,14 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
 
     # -- Performance --
     vsync: BoolProperty(
-        name="V-Sync",
-        description="Limit FPS to monitor refresh rate to reduce screen tearing",
+        name="Match Display Rate",
+        description="Pace continuous redraws at the primary monitor refresh rate",
         default=False,
         update=_tag_redraw,
     )
     fps_limit: IntProperty(
         name="FPS Limit", default=0, min=0, max=240,
-        description="Limit viewport FPS (0 = unlimited, overridden by V-Sync)",
+        description="Pace automatic redraws while idle (0 = unlimited). User input always redraws immediately",
         update=_tag_redraw,
     )
 
@@ -248,6 +270,32 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
     )
 
 
+class IGNIS_OT_realtime(bpy.types.Operator):
+    bl_idname = "ignis.realtime"
+    bl_label = "Ignis RT Real-Time"
+    bl_description = "Switch to the Ignis RT rendered viewport with interactive sampling"
+
+    @classmethod
+    def poll(cls, context):
+        return context.area and context.area.type == 'VIEW_3D'
+
+    def execute(self, context):
+        import gpu
+        if gpu.platform.backend_type_get() not in {'OPENGL', 'VULKAN'}:
+            self.report({'ERROR'}, "Ignis RT requires Blender's Vulkan or OpenGL backend")
+            return {'CANCELLED'}
+        context.scene.ignis_rt.interactive = True
+        engine._load_error = ""
+        context.scene.render.engine = 'IGNIS_RT'
+        context.space_data.shading.type = 'RENDERED'
+        return {'FINISHED'}
+
+
+def _draw_realtime(self, context):
+    self.layout.separator()
+    self.layout.operator("ignis.realtime", icon='SHADING_RENDERED')
+
+
 class IGNIS_OT_set_fps_position(bpy.types.Operator):
     bl_idname = "ignis.set_fps_position"
     bl_label = "Set Overlay Position"
@@ -260,6 +308,18 @@ class IGNIS_OT_set_fps_position(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class IGNIS_OT_apply_display(bpy.types.Operator):
+    bl_idname = "ignis.apply_display"
+    bl_label = "Apply Display Settings"
+    bl_description = "Restart Ignis at the current viewport size and apply DLSS settings"
+
+    def execute(self, context):
+        if engine._ignis_initialized:
+            engine._restart_requested = True
+        _tag_redraw(self, context)
+        return {'FINISHED'}
+
+
 class IGNIS_OT_reload_scene(bpy.types.Operator):
     bl_idname = "ignis.reload_scene"
     bl_label = "Reload Scene"
@@ -268,6 +328,7 @@ class IGNIS_OT_reload_scene(bpy.types.Operator):
     def execute(self, context):
         from . import engine
         engine._ignis_full_dirty = True
+        engine._load_error = ""
         # Tag viewport for redraw so it picks up the flag
         for area in context.screen.areas:
             if area.type == 'VIEW_3D':
@@ -296,7 +357,7 @@ class IGNIS_OT_reload_shaders(bpy.types.Operator):
 
 
 class IGNIS_PT_sampling(bpy.types.Panel):
-    bl_label = "Sampling"
+    bl_label = "Real-Time Viewport"
     bl_idname = "IGNIS_PT_sampling"
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
@@ -312,6 +373,12 @@ class IGNIS_PT_sampling(bpy.types.Panel):
         props = context.scene.ignis_rt
         layout.use_property_split = True
         layout.use_property_decorate = False
+        layout.prop(props, "interactive")
+        if props.interactive:
+            layout.prop(props, "settle_delay")
+            layout.label(text="In motion: 1 sample, 2 bounces")
+            layout.separator()
+            layout.label(text="When still")
         layout.prop(props, "max_bounces")
         layout.prop(props, "samples_per_pixel")
 
@@ -334,6 +401,11 @@ class IGNIS_PT_dlss(bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         layout.prop(props, "dlss_quality")
+        layout.prop(props, "display_limit")
+        if engine._ignis_initialized:
+            if engine._capture_restart_config(context.scene) != engine._ignis_init_config:
+                layout.label(text="Restart needed to apply changes", icon='INFO')
+            layout.operator("ignis.apply_display", icon='FILE_REFRESH')
 
 
 class IGNIS_PT_color(bpy.types.Panel):
@@ -375,7 +447,8 @@ class IGNIS_PT_performance(bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         layout.prop(props, "vsync")
-        layout.prop(props, "fps_limit")
+        if not props.vsync:
+            layout.prop(props, "fps_limit")
         layout.prop(props, "fps_overlay")
         layout.prop(props, "show_gpu_profiler")
 
@@ -469,6 +542,9 @@ def register():
 
     bpy.utils.register_class(IgnisRTPreferences)
     bpy.utils.register_class(IgnisRTSceneProperties)
+    bpy.utils.register_class(IGNIS_OT_realtime)
+    bpy.utils.register_class(IGNIS_OT_apply_display)
+    bpy.types.VIEW3D_MT_view.append(_draw_realtime)
     bpy.utils.register_class(IGNIS_OT_set_fps_position)
     bpy.utils.register_class(IGNIS_OT_reload_scene)
     bpy.utils.register_class(IGNIS_OT_reload_shaders)
@@ -544,6 +620,9 @@ def unregister():
     bpy.utils.unregister_class(IGNIS_OT_reload_shaders)
     bpy.utils.unregister_class(IGNIS_OT_reload_scene)
     bpy.utils.unregister_class(IGNIS_OT_set_fps_position)
+    bpy.types.VIEW3D_MT_view.remove(_draw_realtime)
+    bpy.utils.unregister_class(IGNIS_OT_realtime)
+    bpy.utils.unregister_class(IGNIS_OT_apply_display)
     del bpy.types.Scene.ignis_rt
     bpy.utils.unregister_class(IgnisRTSceneProperties)
     bpy.utils.unregister_class(IgnisRTPreferences)

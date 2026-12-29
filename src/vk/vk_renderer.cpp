@@ -1305,14 +1305,7 @@ void Renderer::RenderFrameRT() {
     VkDevice device = context_->GetDevice();
     VkCommandBuffer cmd = commandBuffers_[currentFrame_];
 
-    // Wait for ALL in-flight frames to complete.  With double-buffered interop,
-    // GL reads the buffer from the most recent submit (prevSlot), so we must
-    // ensure it's done before draw_gl runs after this call returns.
-    // Waiting for both fences here keeps draw_gl non-blocking (~0ms).
-    vkWaitForFences(device, MAX_FRAMES_IN_FLIGHT, inFlightFences_.data(), VK_TRUE, UINT64_MAX);
-    vkResetFences(device, 1, &inFlightFences_[currentFrame_]);
-
-    // GPU profiling: readback AFTER fence wait (all GPU work done, no blocking)
+    // The previous submission finished before handing its image to OpenGL.
     if (!timestampReady_) InitTimestampQueries();
     if (timestampReady_ && frameIndex_ > 0) ReadbackTimestamps();
 
@@ -1954,7 +1947,9 @@ void Renderer::RenderFrameRT() {
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
 
-    VkResult submitResult = vkQueueSubmit(context_->GetGraphicsQueue(), 1, &submitInfo, inFlightFences_[currentFrame_]);
+    VkFence ready = inFlightFences_[currentFrame_];
+    if (!VK_CHECK(vkResetFences(device, 1, &ready))) return;
+    VkResult submitResult = vkQueueSubmit(context_->GetGraphicsQueue(), 1, &submitInfo, ready);
     if (submitResult != VK_SUCCESS) {
         if (nrdInitialized_) {
             Log(L"[VK Renderer] Submit failed (%d) — disabling NRD\n", (int)submitResult);
@@ -1963,9 +1958,10 @@ void Renderer::RenderFrameRT() {
         return;
     }
 
-    // NRC: end frame (must be called after queue submit)
-
-    // No WaitIdle — double-buffered readback with per-buffer fence sync
+    // GL samples the just-submitted texture. Wait for this submit, not the
+    // entire queue, before rebinding descriptors or changing shared buffers
+    // (camera, lights, materials) for the next Blender redraw.
+    if (!VK_CHECK(vkWaitForFences(device, 1, &ready, VK_TRUE, UINT64_MAX))) return;
 
     // After rendering, current transforms become previous for the next frame.
     // Without this, prevTransforms would stay stale after an object stops
@@ -1979,22 +1975,14 @@ void Renderer::RenderFrameRT() {
         rtPipeline_->SwapGIReservoirBuffers();
     }
 
-    // Double-buffer swap: flip write/read indices so GL displays the completed frame
-    // while RT writes to the other buffer next frame.
-    // Note: the fence wait at the START of the next RenderFrameRT() guarantees the
-    // read buffer's GPU work is complete before DrawGL() reads it.
+    // GL gets the completed image. RT will write to the other image next.
     if (interop_) {
         interop_->SwapBuffers();
         // Update all descriptors that reference the interop image to point to new write slot
         if (rtPipeline_ && (!dlssActive_ || dlssDebugBypass_)) {
             rtPipeline_->UpdateStorageImage(interop_->GetSharedImageView());
         }
-        if (tonemapReady_) {
-            UpdateTonemapDescriptors();
-        }
-        if (compositeReady_ && !dlssActive_) {
-            UpdateCompositeDescriptors();
-        }
+        // Tonemap and composite bind their output just before dispatch.
     }
 
     frameIndex_++;
@@ -4236,12 +4224,13 @@ void Renderer::ReadbackTimestamps() {
 }
 
 void Renderer::Shutdown() {
+    if (context_ && context_->GetDevice() != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(context_->GetDevice());
+    }
     ShutdownImGui();
     ShutdownTimestampQueries();
     if (context_ && context_->GetDevice() != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(context_->GetDevice());
-
-        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        for (size_t i = 0; i < inFlightFences_.size(); i++) {
             if (renderFinishedSemaphores_[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(context_->GetDevice(), renderFinishedSemaphores_[i], nullptr);
             }

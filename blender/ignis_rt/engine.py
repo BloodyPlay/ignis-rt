@@ -13,7 +13,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 
 from . import dll_wrapper
-from . import scene_export
+from . import scene_export, realtime
 from .dll_wrapper import TLASInstance
 
 
@@ -348,22 +348,63 @@ def _bake_view_transform_lut(scene):
     return True
 
 
+_packed_shader = None
+
+
+def _display_shader():
+    """Unpack RGB8 from one 32-bit texel. Filter colors after decoding."""
+    global _packed_shader
+    if _packed_shader is None:
+        interface = gpu.types.GPUStageInterfaceInfo("ignis_display")
+        interface.smooth('VEC2', "uv")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.vertex_in(0, 'VEC2', "pos")
+        info.vertex_in(1, 'VEC2', "texCoord")
+        info.vertex_out(interface)
+        info.fragment_out(0, 'VEC4', "fragColor")
+        info.sampler(0, 'FLOAT_2D', "frameTex")
+        info.vertex_source("""
+            void main() {
+                uv = texCoord;
+                gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+            }
+        """)
+        info.fragment_source("""
+            vec3 readRGB(ivec2 p, ivec2 extent) {
+                float raw = texelFetch(frameTex, clamp(p, ivec2(0), extent - 1), 0).r;
+                return unpackUnorm4x8(floatBitsToUint(raw)).rgb;
+            }
+            void main() {
+                ivec2 extent = textureSize(frameTex, 0);
+                vec2 pixel = uv * vec2(extent) - 0.5;
+                ivec2 p = ivec2(floor(pixel));
+                vec2 f = fract(pixel);
+                vec3 top = mix(readRGB(p, extent), readRGB(p + ivec2(1, 0), extent), f.x);
+                vec3 bottom = mix(readRGB(p + ivec2(0, 1), extent),
+                                  readRGB(p + ivec2(1, 1), extent), f.x);
+                fragColor = vec4(mix(top, bottom, f.y), 1.0);
+            }
+        """)
+        _packed_shader = gpu.shader.create_from_info(info)
+    return _packed_shader
+
+
 def _draw_texture_flipped(texture, w, h):
-    """Draw texture fullscreen with V flipped (Vulkan top-down -> OpenGL bottom-up)."""
+    """Present display-ready pixels with a vertical flip in the active viewport."""
     gpu.state.blend_set('NONE')
     gpu.state.depth_test_set('NONE')
     gpu.state.depth_mask_set(False)
 
-    shader = gpu.shader.from_builtin('IMAGE')
+    shader = _display_shader()
     batch = batch_for_shader(
-        shader, 'TRI_FAN',
+        shader, 'TRI_STRIP',
         {
-            "pos": ((0, 0), (w, 0), (w, h), (0, h)),
-            "texCoord": ((0, 1), (1, 1), (1, 0), (0, 0)),
+            "pos": ((0, 0), (1, 0), (0, 1), (1, 1)),
+            "texCoord": ((0, 1), (1, 1), (0, 0), (1, 0)),
         },
     )
     shader.bind()
-    shader.uniform_sampler("image", texture)
+    shader.uniform_sampler("frameTex", texture)
     batch.draw(shader)
 
 
@@ -375,12 +416,11 @@ _ignis_blas_handles = {}       # mesh_key -> BLAS handle
 _ignis_obj_to_mesh = {}        # obj.name -> mesh_key (for BLAS lookup by object name)
 _ignis_known_objects = set()   # ALL obj.names seen during initial load (including skipped)
 _ignis_hidden_objects = set()  # obj.names in hidden collections (skip in sync)
-_ignis_float_buffer = None     # ctypes c_float array for readback (legacy)
-_ignis_byte_buffer = None      # ctypes c_uint8 array for RGBA8 readback
-_ignis_gpu_texture = None      # Reusable GPUTexture (avoids alloc every frame)
+_ignis_byte_buffer = None      # NumPy buffer for RGBA8 readback
+_ignis_gpu_texture = None      # Most recent display texture
 _ignis_frame_index = 0         # continuous frame counter
 _ignis_tex_manager = None      # Texture manager handle (opaque void*)
-_fps_times = []
+_motion = realtime.Motion()
 _ignis_hair_frand_tables = None
 _ignis_hair_frand_cache = {}
 _ignis_disable_tonemap_test = False
@@ -413,6 +453,7 @@ def _capture_restart_config(scene):
         props = scene.ignis_rt
         return {
             "dlss_quality": int(props.dlss_quality),
+            "display_limit": int(props.display_limit),
             "use_wavefront": bool(props.use_wavefront),
         }
     except Exception:
@@ -421,7 +462,6 @@ def _capture_restart_config(scene):
 # ── Incremental update flags (Cycles-style) ──
 _ignis_full_dirty = True       # need full scene upload (meshes + materials + TLAS)
 _ignis_materials_dirty = False  # need materials-only re-upload (property tweak)
-_ignis_tlas_dirty = False      # need TLAS rebuild only (move/hide/show/delete)
 _ignis_objects_dirty = False   # need FULL transform sync (Scene change, add/remove)
 _ignis_changed_objects = set() # names of individual objects whose transforms changed
 _ignis_cached_tlas = []        # [(mesh_key, obj_key, transform), ...] from last full sync
@@ -431,13 +471,15 @@ _ignis_parent_groups = {}      # parent_name → {"indices": np.array(uint32), "
 _ignis_direct_objects = {}     # obj_name → tlas_idx (single direct objects)
 _ignis_deformed_meshes = set() # obj_keys whose mesh geometry changed (for BLAS refit)
 _ignis_mesh_to_objkeys = {}    # mesh.data.name → [obj_keys] for deformation lookup
-_ignis_vert_hashes = {}        # obj_key → hash of vertex positions (detect actual deformation)
-_ignis_last_full_upload = 0.0  # perf_counter timestamp (cooldown for init burst)
+_ignis_mesh_signatures = {}    # obj_key → last successfully uploaded deformation
 _ignis_instance_count = 0      # mesh instance count after last sync
 _ignis_frames_since_sync = 0   # frames without any transform sync (for periodic validation)
-_ignis_last_tex_names = None   # texture name tuple from last upload (skip re-upload if same)
-_ignis_last_transforms = None  # cached instance transforms hash for change detection
-_ignis_last_light_count = -1   # track light count for emissive re-export
+_ignis_texture_bindings = ()   # ordered immutable keys for material textures on the GPU
+_lighting_dirty = True
+_last_lights = None
+_last_sun = None
+_restart_requested = False
+_last_scene = None
 _ignis_hdri_sun = None         # sun extracted from HDRI (used as fallback when no SUN light)
 _ignis_mat_name_to_index = {}  # persistent material name→index mapping for incremental uploads
 _ignis_last_draw_time = 0.0    # perf_counter of last view_draw (detect pause/resume)
@@ -457,11 +499,15 @@ LOAD_TLAS = 6          # build acceleration structure
 LOAD_FINALIZE = 7      # final setup (sun, etc.)
 LOAD_TEX_UPLOAD = 8    # upload textures one-at-a-time to GPU (smooth spinner)
 
-FADEIN_DURATION = 0.8  # seconds to show loading screen before starting work
+FADEIN_DURATION = 0.12  # seconds to show loading screen before starting work
 
 _load_stage = LOAD_IDLE
 _load_start_time = 0.0
 _load_status = ""
+_load_error = ""
+_initializing = None
+_pending_area = 0
+_display_hz = None
 _ignis_rendering = False  # guard flag: True while render_frame+draw_gl are in-flight
 _load_progress = 0.0   # 0.0-1.0
 # Cached data between stages
@@ -475,26 +521,102 @@ _load_textures_list = None
 _load_obj_to_mesh_key = None
 _load_depsgraph = None
 _load_tex_idx = 0
-_load_tex_buffers = []
-MESH_BATCH_SIZE = 4    # meshes per frame during loading
 
 
 from . import loading_screen
 
 
+def _refresh_rate():
+    global _display_hz
+    if _display_hz is None:
+        user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        user.GetDC.restype = ctypes.c_void_p
+        dc = ctypes.c_void_p(user.GetDC(None))
+        try:
+            rate = gdi.GetDeviceCaps(dc, 116) if dc.value else 0  # VREFRESH
+            _display_hz = rate if rate > 1 else 60
+        finally:
+            if dc.value:
+                user.ReleaseDC(None, dc)
+    return _display_hz
+
+
+def _delayed_redraw():
+    # Do not keep a RenderEngine, Blender context or Area alive in the timer.
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D' and area.as_pointer() == _pending_area:
+                area.tag_redraw()
+                return None
+
+
+def _request_frame(renderer, context, props, start):
+    global _pending_area
+    limit = _refresh_rate() if props.vsync else props.fps_limit
+    delay = 1.0 / limit - (time.perf_counter() - start) if limit else 0
+    if delay < 0.001:
+        renderer.tag_redraw()
+    elif not bpy.app.timers.is_registered(_delayed_redraw):
+        _pending_area = context.area.as_pointer()
+        bpy.app.timers.register(_delayed_redraw, first_interval=delay)
+
+
 @bpy.app.handlers.persistent
 def _on_undo_redo(scene, depsgraph=None):
     """Force full transform sync after undo/redo."""
-    global _ignis_objects_dirty
-    _ignis_objects_dirty = True
+    global _ignis_objects_dirty, _lighting_dirty
+    _ignis_objects_dirty = _lighting_dirty = True
+
+
+def _note_object(update):
+    """A light edit must not fall through to a full geometry rebuild."""
+    global _lighting_dirty
+    obj = update.id
+    if obj.type == 'LIGHT':
+        _lighting_dirty = True
+    if obj.type == 'MESH' or obj.name in _ignis_parent_groups:
+        if update.is_updated_transform or obj.name not in _ignis_known_objects:
+            _ignis_changed_objects.add(obj.name)
+        # A material slider also tags the object as geometry + shading.
+        # Actual mesh changes are reported separately by the Mesh update.
+        if (update.is_updated_geometry and not update.is_updated_shading
+                and obj.name in _ignis_blas_handles):
+            _ignis_deformed_meshes.add(obj.name)
+
+
+def _sync_lighting(depsgraph):
+    """Rebuild light data on depsgraph changes only. Keep the tree on the GPU."""
+    global _lighting_dirty, _last_sun, _last_lights
+    if not _lighting_dirty:
+        return False
+    sun = scene_export.export_sun(depsgraph)
+    if sun["sun_intensity"] <= 0.0 and _ignis_hdri_sun:
+        sun = _ignis_hdri_sun
+    lights = tuple(scene_export.export_lights(depsgraph))
+    changed = sun != _last_sun or lights != _last_lights
+    if sun != _last_sun:
+        for key in ("sun_elevation", "sun_azimuth", "sun_intensity"):
+            dll_wrapper.set_float(key, sun[key])
+        for name, value in zip("rgb", sun.get("sun_color", (1.0, 1.0, 1.0))):
+            dll_wrapper.set_float("sun_color_" + name, value)
+        for key, default in (("sun_size", 0.009512), ("sun_disc_intensity", 1.0),
+                             ("air_density", 1.0), ("dust_density", 1.0),
+                             ("ozone_density", 1.0), ("altitude", 0.0)):
+            dll_wrapper.set_float(key, sun.get(key, default))
+        _last_sun = dict(sun)
+    if lights != _last_lights:
+        dll_wrapper.upload_lights(lights, len(lights) // 16)
+        _last_lights = lights
+    _lighting_dirty = False
+    return changed
 
 
 @bpy.app.handlers.persistent
 def _on_depsgraph_update(scene, depsgraph=None):
     """Catch ALL depsgraph changes including modifier property edits.
     Blender doesn't always call RenderEngine.view_update for these."""
-    global _ignis_deformed_meshes, _ignis_changed_objects
-    if _load_stage != LOAD_IDLE or not _ignis_blas_handles:
+    global _ignis_deformed_meshes, _ignis_changed_objects, _lighting_dirty
+    if _load_stage != LOAD_IDLE or not _ignis_initialized:
         return
     if not depsgraph:
         return
@@ -502,21 +624,11 @@ def _on_depsgraph_update(scene, depsgraph=None):
     for update in depsgraph.updates:
         uid = update.id
         if isinstance(uid, bpy.types.Object):
-            _ignis_changed_objects.add(uid.name)
-            # Only flag for deformation if object has deforming modifiers
-            if uid.name in _ignis_blas_handles and len(uid.modifiers) > 0:
-                # Filter: only modifiers that deform geometry (not Boolean cutters, etc.)
-                _DEFORM_TYPES = {'SIMPLE_DEFORM', 'LATTICE', 'ARMATURE', 'MESH_DEFORM',
-                                 'SHRINKWRAP', 'SMOOTH', 'CORRECTIVE_SMOOTH', 'LAPLACIANSMOOTH',
-                                 'SURFACE_DEFORM', 'WARP', 'WAVE', 'CLOTH', 'SOFT_BODY',
-                                 'HOOK', 'DISPLACE', 'CAST', 'CURVE', 'LAPLACIANDEFORM',
-                                 'SUBSURF', 'MULTIRES', 'SKIN', 'SOLIDIFY', 'ARRAY',
-                                 'MIRROR', 'SCREW', 'BEVEL', 'NODES'}
-                has_deform = any(m.type in _DEFORM_TYPES for m in uid.modifiers)
-                if has_deform:
-                    _ignis_deformed_meshes.add(uid.name)
-                    _needs_redraw = True
-        elif isinstance(uid, bpy.types.Mesh):
+            _note_object(update)
+            _needs_redraw |= uid.name in _ignis_deformed_meshes
+        elif isinstance(uid, (bpy.types.Light, bpy.types.World, bpy.types.Collection, bpy.types.Scene)):
+            _lighting_dirty = True
+        elif isinstance(uid, bpy.types.Mesh) and update.is_updated_geometry:
             obj_keys = _ignis_mesh_to_objkeys.get(uid.name)
             if obj_keys:
                 for ok in obj_keys:
@@ -533,15 +645,25 @@ def _on_depsgraph_update(scene, depsgraph=None):
 
 def _ignis_shutdown():
     global _ignis_initialized, _ignis_width, _ignis_height
-    global _ignis_blas_handles, _ignis_float_buffer, _ignis_byte_buffer
+    global _ignis_blas_handles, _ignis_byte_buffer
     global _ignis_gpu_texture, _ignis_tex_manager
-    global _ignis_frame_index, _ignis_full_dirty, _ignis_materials_dirty, _ignis_tlas_dirty, _ignis_objects_dirty
+    global _ignis_frame_index, _ignis_full_dirty, _ignis_materials_dirty, _ignis_objects_dirty
     global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
-    global _ignis_last_full_upload, _ignis_instance_count
-    global _fps_times
+    global _ignis_instance_count
+    global _motion, _packed_shader
     global _load_stage, _ignis_last_draw_time
     global _ignis_cm_lut_signature, _ignis_cm_lut_valid
     global _ignis_rendering
+    global _initializing, _load_error
+    _load_error = ""
+    if _initializing is not None:
+        thread, result = _initializing
+        thread.join()
+        _initializing = None
+        _ignis_initialized = result["ok"]
+        _load_stage = LOAD_IDLE
+    if bpy.app.timers.is_registered(_delayed_redraw):
+        bpy.app.timers.unregister(_delayed_redraw)
     # Wait for any in-flight render to complete before destroying
     _wait_count = 0
     while _ignis_rendering and _wait_count < 100:
@@ -558,22 +680,20 @@ def _ignis_shutdown():
         _ignis_width = 0
         _ignis_height = 0
         _ignis_blas_handles = {}
-        _ignis_float_buffer = None
         _ignis_byte_buffer = None
         _ignis_gpu_texture = None
         _ignis_frame_index = 0
         _ignis_full_dirty = True
         _ignis_materials_dirty = False
-        _ignis_tlas_dirty = False
         _ignis_objects_dirty = False
         _ignis_changed_objects = set()
         _ignis_cached_tlas = []
         _ignis_objkey_to_tlas = {}
-        _ignis_last_full_upload = 0.0
         _ignis_instance_count = 0
         _ignis_cm_lut_signature = None
         _ignis_cm_lut_valid = False
-        _fps_times = []
+        _motion = realtime.Motion()
+        _packed_shader = None
         from . import perf_overlay
         perf_overlay.reset()
         _load_stage = LOAD_IDLE
@@ -592,130 +712,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
     # Init
     # ------------------------------------------------------------------
 
-    def _ensure_init(self, width, height):
-        """Initialize or resize the renderer if needed. Returns True if ready."""
-        global _ignis_initialized, _ignis_width, _ignis_height
-        global _ignis_float_buffer, _ignis_byte_buffer, _ignis_gpu_texture
-        global _ignis_frame_index, _ignis_blas_handles, _ignis_full_dirty, _ignis_materials_dirty, _ignis_tlas_dirty, _ignis_objects_dirty
-        global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
-
-        if not dll_wrapper.load():
-            _log("ERROR: DLL failed to load")
-            return False
-
-        if _ignis_initialized and _ignis_width == width and _ignis_height == height:
-            return True
-
-        if _ignis_initialized:
-            # Don't reinit on resize during loading — Blender adjusts layout
-            # when opening complex scenes, causing spurious size changes
-            if _load_stage != LOAD_IDLE:
-                _log(f" Resize {_ignis_width}x{_ignis_height} -> {width}x{height} ignored (loading)")
-                return True
-            _log(f" Reinit: {_ignis_width}x{_ignis_height} -> {width}x{height}")
-            _ignis_shutdown()
-
-        from . import get_log_path, get_base_path
-        log_path = get_log_path()
-
-        # Write diagnostics to separate file BEFORE anything else
-        import os as _os
-        _diag_path = _os.path.join(_os.path.expanduser("~"), "ignis-diag.txt")
-        try:
-            _adir = _os.path.dirname(_os.path.abspath(__file__))
-            with open(_diag_path, "w") as _df:
-                _df.write(f"addon_dir={_adir}\n")
-                _bcrumb = _os.path.join(_adir, "_deploy_root.txt")
-                _df.write(f"breadcrumb_exists={_os.path.isfile(_bcrumb)}\n")
-                if _os.path.isfile(_bcrumb):
-                    with open(_bcrumb) as _bf:
-                        _bc = _bf.read().strip()
-                    _df.write(f"breadcrumb={_bc}\n")
-                    _df.write(f"shaders_there={_os.path.isdir(_os.path.join(_bc, 'shaders'))}\n")
-                _df.write(f"shaders_in_addon={_os.path.isdir(_os.path.join(_adir, 'shaders'))}\n")
-        except Exception as _e:
-            pass
-
-        base_path = get_base_path()
-        dll_wrapper.set_log_path(log_path)
-        dll_wrapper.set_base_path(base_path)
-        _log(f" log: {log_path}")
-        _log(f" base: {base_path}")
-
-        dll_wrapper.set_int("shader_mode", 1)
-
-        # DLSS + Ray Reconstruction always enabled (core engine requirement)
-        dll_wrapper.set_int("dlss_enabled", 1)
-        dll_wrapper.set_int("dlss_rr_enabled", 1)
-        try:
-            props = bpy.context.scene.ignis_rt
-            quality = int(props.dlss_quality)
-            dll_wrapper.set_int("dlss_quality", quality)
-            _log(f" DLSS {quality} + Ray Reconstruction")
-            if hasattr(props, 'samples_per_pixel') and props.samples_per_pixel > 1:
-                dll_wrapper.set_int("spp", props.samples_per_pixel)
-                _log(f" SPP: {props.samples_per_pixel}")
-            if props.use_wavefront:
-                dll_wrapper.set_int("use_wavefront", 1)
-                _log(f" Wavefront path tracing enabled")
-        except Exception:
-            pass
-
-        _log(f" ignis_create({width}, {height}) ...")
-        if not dll_wrapper.create(width, height):
-            _log(f" ERROR: ignis_create({width}, {height}) failed -- check {log_path}")
-            return False
-
-        _log("ignis_create OK")
-
-        # Report denoiser status
-        dlss_on = dll_wrapper.get_int("dlss_active")
-        rr_on = dll_wrapper.get_int("dlss_rr_active")
-        nrd_on = dll_wrapper.get_int("nrd_active")
-        if rr_on:
-            _log(" Denoiser: DLSS Ray Reconstruction")
-        elif nrd_on:
-            _log(" Denoiser: NRD (RELAX + SIGMA)")
-        elif dlss_on:
-            _log(" Denoiser: DLSS SR only (no denoiser)")
-        else:
-            _log(" Denoiser: None")
-
-        global _ignis_init_config
-        if not _ignis_init_config:
-            try:
-                _ignis_init_config = _capture_restart_config(bpy.context.scene)
-            except Exception:
-                _ignis_init_config = {}
-
-        _ignis_initialized = True
-        _ignis_width = width
-        _ignis_height = height
-        _ignis_frame_index = 0
-        _ignis_blas_handles = {}
-        _ignis_full_dirty = True
-        _ignis_materials_dirty = False
-        _ignis_tlas_dirty = False
-        _ignis_objects_dirty = False
-        _ignis_changed_objects = set()
-        _ignis_cached_tlas = []
-        _ignis_objkey_to_tlas = {}
-        _ignis_float_buffer = (ctypes.c_float * (width * height * 4))()
-        _ignis_byte_buffer = (ctypes.c_uint8 * (width * height * 4))()
-
-        return True
-
-    # ------------------------------------------------------------------
-    # Staged loading — process one stage per view_draw call
-    # ------------------------------------------------------------------
-
     def _begin_staged_load(self, depsgraph):
         """Start the staged loading pipeline."""
         global _load_stage, _load_start_time, _load_status, _load_progress
         global _load_unique_meshes, _load_scene_instances, _load_mesh_keys, _load_mesh_idx
         global _load_materials_data, _load_mat_name_to_index, _load_textures_list, _load_obj_to_mesh_key, _load_hidden
         global _load_depsgraph
-        global _ignis_blas_handles, _ignis_init_config
+        global _ignis_blas_handles
 
         _load_stage = LOAD_EXPORT
         _load_start_time = time.perf_counter()
@@ -729,8 +732,9 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         _load_mat_name_to_index = None
         _load_textures_list = None
         _ignis_blas_handles = {}
-        _ignis_init_config = _capture_restart_config(depsgraph.scene_eval)
-        # Destroy texture manager before clearing geometry (avoids dangling references)
+        # ClearGeometry waits for outstanding GPU work. TextureManager::Shutdown
+        # destroys images immediately, so it must run after that wait.
+        dll_wrapper.clear_geometry()
         global _ignis_tex_manager
         if _ignis_tex_manager is not None:
             try:
@@ -738,9 +742,6 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             except Exception:
                 pass
             _ignis_tex_manager = None
-        # Clear GPU BLAS before reload — prevents index mismatch when BLAS
-        # accumulate across reloads (handle 0 would reference old geometry)
-        dll_wrapper.clear_geometry()
         _log("Staged load: BEGIN")
 
     def _tick_staged_load(self, depsgraph):
@@ -749,14 +750,15 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         global _load_stage, _load_status, _load_progress
         global _load_unique_meshes, _load_scene_instances, _load_mesh_keys, _load_mesh_idx
         global _load_materials_data, _load_mat_name_to_index, _load_textures_list, _load_obj_to_mesh_key, _load_hidden
-        global _load_tex_idx, _load_tex_buffers
+        global _load_tex_idx
+        global _ignis_init_config, _last_scene, _last_lights, _last_sun, _lighting_dirty, _motion
         global _ignis_initialized, _ignis_width, _ignis_height
-        global _ignis_float_buffer, _ignis_byte_buffer
+        global _ignis_byte_buffer
         global _ignis_blas_handles, _ignis_frame_index
-        global _ignis_full_dirty, _ignis_materials_dirty, _ignis_tlas_dirty, _ignis_objects_dirty
+        global _ignis_full_dirty, _ignis_materials_dirty, _ignis_objects_dirty
         global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
-        global _ignis_last_full_upload, _ignis_instance_count, _ignis_tex_manager, _ignis_last_draw_time
-        global _ignis_last_tex_names
+        global _ignis_instance_count, _ignis_tex_manager, _ignis_last_draw_time
+        global _ignis_texture_bindings
 
         # Yield frame: skip one frame of work to let the spinner animate
         if hasattr(self, '_load_yield') and self._load_yield:
@@ -781,62 +783,54 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             # ── Stage 0: Vulkan init in background thread (spinner stays smooth) ──
             import threading
 
-            if not hasattr(self, '_init_thread'):
+            global _initializing
+            if _initializing is None:
                 # First call: load DLL + configure on main thread, then start worker
                 _load_status = "Initializing renderer..."
                 _load_progress = 0.01
-                dll_wrapper.load()
+                if not dll_wrapper.load():
+                    raise RuntimeError("Unable to load ignis_rt.dll")
                 from . import get_log_path, get_base_path
                 dll_wrapper.set_log_path(get_log_path())
                 dll_wrapper.set_base_path(get_base_path())
                 dll_wrapper.set_int("shader_mode", 1)
                 dll_wrapper.set_int("dlss_enabled", 1)
                 dll_wrapper.set_int("dlss_rr_enabled", 1)
-                # Bake active view transform LUT using OCIO (supports ALL transforms + displays)
-                try:
-                    _bake_view_transform_lut(bpy.context.scene)
-                except Exception as _e:
-                    _log(f"Runtime LUT bake failed during init: {_e}")
-                try:
-                    props = bpy.context.scene.ignis_rt
-                    dll_wrapper.set_int("dlss_quality", int(props.dlss_quality))
-                    if hasattr(props, 'samples_per_pixel') and props.samples_per_pixel > 1:
-                        dll_wrapper.set_int("spp", props.samples_per_pixel)
-                    if props.use_wavefront:
-                        dll_wrapper.set_int("use_wavefront", 1)
-                except Exception:
-                    pass
-
-                w = self._last_w if hasattr(self, '_last_w') else 1920
-                h = self._last_h if hasattr(self, '_last_h') else 1080
-                self._init_w, self._init_h = w, h
-                self._init_ok = None  # result from thread
+                # The LUT can only be uploaded after the renderer exists.
+                props = bpy.context.scene.ignis_rt
+                _ignis_init_config = _capture_restart_config(bpy.context.scene)
+                dll_wrapper.set_int("dlss_quality", int(props.dlss_quality))
+                dll_wrapper.set_int("spp", props.samples_per_pixel)
+                dll_wrapper.set_int("use_wavefront", int(props.use_wavefront))
+                w, h = realtime.display_size(self._last_w, self._last_h, int(props.display_limit))
+                # Blender can replace the RenderEngine while switching shading.
+                # Never access RNA or an engine instance on the worker thread.
+                result = {"size": (w, h), "ok": False}
 
                 def _worker():
                     try:
-                        self._init_ok = dll_wrapper.create(w, h)
+                        result["ok"] = dll_wrapper.create(w, h)
                     except Exception as e:
-                        _log(f"Init thread error: {e}")
-                        self._init_ok = False
+                        result["error"] = str(e)
 
-                self._init_thread = threading.Thread(target=_worker, daemon=True)
-                self._init_thread.start()
+                thread = threading.Thread(target=_worker, daemon=True)
+                thread.start()
+                _initializing = thread, result
                 return False
 
             # Poll thread
-            if self._init_thread.is_alive():
+            thread, result = _initializing
+            if thread.is_alive():
                 _load_status = "Initializing renderer..."
                 _load_progress = 0.03
                 return False  # spinner keeps spinning
 
             # Thread complete
-            self._init_thread.join()
-            ok = self._init_ok
-            w, h = self._init_w, self._init_h
-            del self._init_thread, self._init_ok, self._init_w, self._init_h
-
-            if not ok:
-                _log("ERROR: ignis_create failed in background thread")
+            thread.join()
+            _initializing = None
+            w, h = result["size"]
+            if not result["ok"]:
+                _log(f"ERROR: ignis_create failed: {result.get('error', 'check native log')}")
                 _load_stage = LOAD_IDLE
                 return True
 
@@ -848,13 +842,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             _ignis_blas_handles = {}
             _ignis_full_dirty = True
             _ignis_materials_dirty = False
-            _ignis_tlas_dirty = False
             _ignis_objects_dirty = False
             _ignis_changed_objects = set()
             _ignis_cached_tlas = []
             _ignis_objkey_to_tlas = {}
-            _ignis_float_buffer = (ctypes.c_float * (w * h * 4))()
-            _ignis_byte_buffer = (ctypes.c_uint8 * (w * h * 4))()
+            # The OpenGL path needs no full-frame host buffers. Readback
+            # allocates its byte array on demand if interop is unavailable.
+            _ignis_byte_buffer = None
             _log("Init complete (background thread)")
             _load_stage = LOAD_EXPORT
             self._load_yield = True
@@ -862,6 +856,8 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
         elif _load_stage == LOAD_EXPORT:
             # ── Stage 1: Export ALL meshes + instances from depsgraph ──
+            _ignis_mesh_signatures.clear()
+            _ignis_deformed_meshes.clear()
             # This extracts geometry from Blender (CPU-bound, requires GIL)
             _load_status = "Exporting geometry..."
             _load_progress = 0.05
@@ -989,18 +985,6 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             _load_progress = 0.1 + 0.4 * (end / max(total, 1))
             if _load_mesh_idx >= total:
                 _log(f"Stage MESHES: {total} uploaded, {len(_ignis_blas_handles)} success")
-                # Dump BLAS mapping with vertex fingerprints for corruption detection
-                import os
-                try:
-                    with open(os.path.join(os.path.expanduser("~"), "ignis-blas-map.txt"), "w") as _bf:
-                        _bf.write(f"BLAS handles ({len(_ignis_blas_handles)} entries):\n")
-                        for mk, bh in sorted(_ignis_blas_handles.items(), key=lambda x: x[1]):
-                            m = _load_unique_meshes.get(mk, {})
-                            pos = m.get('positions', np.array([]))
-                            v0 = f"({pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f})" if len(pos) >= 3 else "?"
-                            _bf.write(f"  blas={bh:3d} mesh='{mk}' tris={m.get('tri_count',0)} v0={v0}\n")
-                except Exception:
-                    pass
                 _load_stage = LOAD_MATERIALS
                 self._load_yield = True  # breathe after mesh upload
             return False
@@ -1017,12 +1001,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     _log(f"Stage MATERIALS: exporting {len(_load_mat_name_to_index)} materials, "
                          f"{len(_load_textures_list)} textures")
                     _load_tex_idx = 0
-                    _load_tex_buffers = []
                     if _load_textures_list:
                         if _ignis_tex_manager is not None:
                             dll_wrapper.destroy_texture_manager(_ignis_tex_manager)
                             _ignis_tex_manager = None
                         _ignis_tex_manager = dll_wrapper.create_texture_manager()
+                        if not _ignis_tex_manager:
+                            raise RuntimeError("Unable to create the material texture manager")
                 except Exception:
                     _log_exception("LOAD_MATERIALS export")
                     _load_stage = LOAD_IDLE
@@ -1041,24 +1026,27 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     _load_progress = 0.50 + 0.15 * ((ti + 1) / max(total_tex, 1))
 
                     # Extract pixel data from Blender (deferred from export_materials)
-                    scene_export.extract_texture_bytes(tex_info)
-
-                    if tex_info["data"] is not None:
-                        _log(f"  tex[{ti}] '{tex_info['name']}': "
-                             f"{tex_info['width']}x{tex_info['height']}, "
-                             f"{len(tex_info['data'])} bytes")
-                        data_bytes = tex_info["data"]
-                        data_np = np.frombuffer(data_bytes, dtype=np.uint8).copy()
-                        _load_tex_buffers.append(data_np)
-                        tex_dxgi = tex_info.get("dxgi_format", 0)
-                        dll_wrapper.texture_manager_add(
+                    slot = -1
+                    if scene_export.extract_texture_bytes(tex_info):
+                        # ignis_texture_manager_add copies the data synchronously.
+                        # Release our bytes here instead of retaining the entire scene.
+                        data_np = np.frombuffer(tex_info.pop("data"), dtype=np.uint8)
+                        slot = dll_wrapper.texture_manager_add(
                             _ignis_tex_manager,
                             tex_info["name"],
                             data_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                            len(data_bytes),
+                            data_np.nbytes,
                             tex_info["width"], tex_info["height"],
-                            1, tex_dxgi,
+                            1, tex_info.get("dxgi_format", 0),
                         )
+                    if slot < 0:
+                        # Never let a failed image shift all subsequent indices.
+                        _log(f"  Texture '{tex_info['name']}' unavailable, using white")
+                        white = (ctypes.c_uint8 * 4)(255, 255, 255, 255)
+                        slot = dll_wrapper.texture_manager_add(
+                            _ignis_tex_manager, tex_info["name"], white, 4, 1, 1, 1, 28)
+                    if slot != ti:
+                        raise RuntimeError(f"Expected texture slot {ti}, received {slot}")
 
                     _load_tex_idx += 1
                     if _load_tex_idx < total_tex:
@@ -1073,7 +1061,6 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             _load_progress = 0.68
             mat_count = max(len(_load_mat_name_to_index), 1)
             dll_wrapper.upload_materials(_load_materials_data, mat_count)
-            _ignis_last_tex_names = tuple(t["name"] for t in _load_textures_list)
             _log(f"Stage MATERIALS: {mat_count} mat, {len(_load_textures_list)} tex")
             self._load_tex_idx_done = False
             _load_stage = LOAD_MATIDS
@@ -1096,14 +1083,11 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                 dll_wrapper.update_texture_descriptors(_ignis_tex_manager)
                 _log(f"  texture upload OK ({total_tex} textures)")
 
-            _load_tex_buffers = []
-
             # Upload material buffer
             _load_status = "Uploading materials..."
             _load_progress = 0.68
             mat_count = max(len(_load_mat_name_to_index), 1)
             dll_wrapper.upload_materials(_load_materials_data, mat_count)
-            _ignis_last_tex_names = tuple(t["name"] for t in _load_textures_list)
             _log(f"Stage MATERIALS: {mat_count} mat, {len(_load_textures_list)} tex")
             self._load_tex_idx_done = False
             _load_stage = LOAD_MATIDS
@@ -1271,31 +1255,34 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             _load_status = "Finalizing..."
             _load_progress = 0.95
 
-            sun = scene_export.export_sun(depsgraph)
-
             # World HDRI environment map
             hdri_sun = None
             try:
+                # The previous manager may have been destroyed on a binding change.
+                dll_wrapper.set_int("hdri_tex_index", -1)
                 hdri = scene_export.export_world_hdri(depsgraph)
-                if hdri and "data" in hdri:
+                if hdri and "data" in hdri and len(_load_textures_list) >= scene_export.MAX_TEXTURE_DESCRIPTORS:
+                    _log("Stage FINALIZE: No free texture descriptor for HDRI")
+                elif hdri and "data" in hdri:
                     # HDRI environment texture
                     _log(f"Stage FINALIZE: HDRI '{hdri['name']}' {hdri['width']}x{hdri['height']}, strength={hdri['strength']:.2f}")
                     hdri_sun = hdri.get("extracted_sun")
+                    if not _ignis_tex_manager:
+                        _ignis_tex_manager = dll_wrapper.create_texture_manager()
                     if _ignis_tex_manager:
-                        data_np = np.frombuffer(hdri["data"], dtype=np.uint8).copy()
+                        data_np = np.frombuffer(hdri["data"], dtype=np.uint8)
                         hdri_dxgi = hdri.get("dxgi_format", 0)
                         hdri_idx = dll_wrapper.texture_manager_add(
                             _ignis_tex_manager, hdri["name"],
                             data_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                             len(hdri["data"]), hdri["width"], hdri["height"], 1, hdri_dxgi)
-                        if hdri_idx >= 0:
-                            dll_wrapper.texture_manager_upload_all(_ignis_tex_manager)
+                        if hdri_idx >= 0 and dll_wrapper.texture_manager_upload_all(_ignis_tex_manager):
                             dll_wrapper.update_texture_descriptors(_ignis_tex_manager)
                             dll_wrapper.set_int("hdri_tex_index", hdri_idx)
                             dll_wrapper.set_float("hdri_strength", hdri["strength"])
                             _log(f"Stage FINALIZE: HDRI uploaded as texture {hdri_idx}")
                         else:
-                            _log("Stage FINALIZE: HDRI texture add failed")
+                            _log("Stage FINALIZE: HDRI texture upload failed")
                     else:
                         _log("Stage FINALIZE: No texture manager for HDRI")
                 elif hdri and "bg_color" in hdri:
@@ -1312,44 +1299,14 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             except Exception:
                 _log_exception("FINALIZE HDRI")
 
-            # Use HDRI-extracted sun if no Blender SUN light exists
             global _ignis_hdri_sun
-            try:
-                if sun["sun_intensity"] <= 0.0 and hdri_sun:
-                    sun = hdri_sun
-                    hdri_str = hdri["strength"] if hdri else 1.0
-                    sun["sun_intensity"] = sun["sun_intensity"] * hdri_str
-                    _log(f"Stage FINALIZE: Sun from HDRI — elev={sun['sun_elevation']:.1f}° "
-                         f"azim={sun['sun_azimuth']:.1f}° intensity={sun['sun_intensity']:.1f} "
-                         f"color=({sun['sun_color'][0]:.3f},{sun['sun_color'][1]:.3f},{sun['sun_color'][2]:.3f})")
-                    # Cache for per-frame sync (export_sun returns 0 when no SUN light)
-                    _ignis_hdri_sun = dict(sun)
-
-                dll_wrapper.set_float("sun_elevation", sun["sun_elevation"])
-                dll_wrapper.set_float("sun_azimuth", sun["sun_azimuth"])
-                dll_wrapper.set_float("sun_intensity", sun["sun_intensity"])
-                sun_color = sun.get("sun_color", (1.0, 1.0, 1.0))
-                dll_wrapper.set_float("sun_color_r", sun_color[0])
-                dll_wrapper.set_float("sun_color_g", sun_color[1])
-                dll_wrapper.set_float("sun_color_b", sun_color[2])
-                # Sky Texture atmosphere properties
-                dll_wrapper.set_float("sun_size", sun.get("sun_size", 0.009512))
-                dll_wrapper.set_float("sun_disc_intensity", sun.get("sun_disc_intensity", 1.0))
-                dll_wrapper.set_float("air_density", sun.get("air_density", 1.0))
-                dll_wrapper.set_float("dust_density", sun.get("dust_density", 1.0))
-                dll_wrapper.set_float("ozone_density", sun.get("ozone_density", 1.0))
-                dll_wrapper.set_float("altitude", sun.get("altitude", 0.0))
-            except Exception:
-                _log_exception("FINALIZE sun")
-
-            # Point/spot/area lights
-            try:
-                light_data = scene_export.export_lights(depsgraph)
-                n_lights = len(light_data) // 16
-                dll_wrapper.upload_lights(light_data, n_lights)
-                _log(f"Stage FINALIZE: {n_lights} lights uploaded")
-            except Exception:
-                _log_exception("FINALIZE lights")
+            _ignis_hdri_sun = None
+            if hdri_sun:
+                _ignis_hdri_sun = dict(hdri_sun)
+                _ignis_hdri_sun["sun_intensity"] *= hdri.get("strength", 1.0)
+            _last_sun = _last_lights = None
+            _lighting_dirty = True
+            _sync_lighting(depsgraph)
 
             # Compute scene AABB for early sky-ray rejection
             try:
@@ -1390,14 +1347,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
             # Save material mapping and obj→mesh mapping for incremental updates
             global _ignis_mat_name_to_index, _ignis_obj_to_mesh, _ignis_known_objects, _ignis_hidden_objects
-            if _load_mat_name_to_index:
-                _ignis_mat_name_to_index = dict(_load_mat_name_to_index)
-            if _load_obj_to_mesh_key:
-                _ignis_obj_to_mesh = dict(_load_obj_to_mesh_key)
+            _ignis_mat_name_to_index = dict(_load_mat_name_to_index)
+            _ignis_texture_bindings = scene_export.texture_bindings(_load_textures_list)
+            _ignis_obj_to_mesh = dict(_load_obj_to_mesh_key or {})
             # Record ALL object names seen — so transform sync knows what's "new" vs "pre-existing"
             _ignis_known_objects = set(_ignis_obj_to_mesh.keys()) | set(_ignis_blas_handles.keys())
-            if _load_hidden:
-                _ignis_hidden_objects = set(_load_hidden)
+            _ignis_hidden_objects = set(_load_hidden or ())
+            _ignis_instance_count = len(_load_scene_instances or ())
             _load_unique_meshes = None
             _load_scene_instances = None
             _load_mesh_keys = []
@@ -1408,12 +1364,12 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
             _ignis_full_dirty = False
             _ignis_materials_dirty = False
-            _ignis_tlas_dirty = False
             _ignis_objects_dirty = False
             _ignis_changed_objects = set()
             _ignis_cached_tlas = []
             _ignis_objkey_to_tlas = {}
-            _ignis_last_full_upload = time.perf_counter()
+            _last_scene = depsgraph.scene.original.session_uid
+            _motion = realtime.Motion()
             _ignis_frame_index = 0
             _ignis_last_draw_time = time.perf_counter()
 
@@ -1441,47 +1397,46 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
         if _load_stage != LOAD_IDLE:
             return
-        if not _ignis_blas_handles:
+        if not _ignis_initialized:
             return
 
-        # Ignore updates for 2 seconds after a load completes
-        # (Blender sends accumulated depsgraph updates that would re-trigger full load)
-        if _ignis_last_full_upload > 0 and (time.perf_counter() - _ignis_last_full_upload) < 2.0:
-            return
-
+        global _lighting_dirty
         has_material_change = False
         deformed_mesh_names = set()
-
+        # Blender reports embedded shader trees with their owners. Names are
+        # not unique: materials and worlds may both use "Shader Nodetree".
         for update in depsgraph.updates:
             uid = update.id
             if isinstance(uid, bpy.types.Object):
-                _ignis_changed_objects.add(uid.name)
-                if update.is_updated_geometry and uid.name in _ignis_blas_handles:
-                    if uid.data:
-                        deformed_mesh_names.add(uid.data.name)
+                _note_object(update)
+            elif isinstance(uid, (bpy.types.Light, bpy.types.World)):
+                _lighting_dirty = True
             elif isinstance(uid, bpy.types.Material):
                 has_material_change = True
-            elif isinstance(uid, bpy.types.NodeTree):
-                is_world_tree = False
-                try:
-                    world = depsgraph.scene.world
-                    if world and world.node_tree and uid.name == world.node_tree.name:
-                        is_world_tree = True
-                except Exception:
-                    pass
-                if not is_world_tree:
+            elif isinstance(uid, bpy.types.Image):
+                # Repaint or file reload can leave every metadata field unchanged.
+                global _ignis_texture_bindings
+                image_id = scene_export.image_identity(uid)
+                if _ignis_texture_bindings and any(key[0] == image_id for key in _ignis_texture_bindings):
+                    _ignis_texture_bindings = None
                     has_material_change = True
+            elif isinstance(uid, bpy.types.NodeTree):
+                # Embedded light/world trees must not trigger material export.
+                if not uid.is_embedded_data:
+                    has_material_change = True
+                    _lighting_dirty = True
             elif isinstance(uid, bpy.types.Mesh):
                 if update.is_updated_geometry:
                     deformed_mesh_names.add(uid.name)
-            elif isinstance(uid, bpy.types.Scene):
+            elif isinstance(uid, (bpy.types.Scene, bpy.types.Collection)):
                 _ignis_objects_dirty = True
+                _lighting_dirty = True
 
         if has_material_change:
             _ignis_materials_dirty = True
 
         # Geometry deformation → BLAS refit (fast) or full reload (topology change)
-        if deformed_mesh_names and not has_material_change:
+        if deformed_mesh_names:
             for mesh_name in deformed_mesh_names:
                 # Use pre-built mapping from LOAD_TLAS
                 obj_keys = _ignis_mesh_to_objkeys.get(mesh_name)
@@ -1501,49 +1456,23 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
     # ------------------------------------------------------------------
 
     def _update_materials(self, depsgraph):
-        global _ignis_materials_dirty, _ignis_frame_index, _ignis_tex_manager
-        global _ignis_last_tex_names, _ignis_mat_name_to_index
+        """Upload only parameters and shader code if all GPU indices are still valid."""
+        global _ignis_frame_index
+        materials_data, mat_map, textures = scene_export.export_materials(
+            depsgraph, hidden_objects=_ignis_hidden_objects,
+            existing_mapping=_ignis_mat_name_to_index)
 
-        t0 = time.perf_counter()
-        materials_data, mat_name_to_index, textures_list = scene_export.export_materials(
-            depsgraph, hidden_objects=_ignis_hidden_objects, existing_mapping=_ignis_mat_name_to_index)
+        # The DLL only appends textures. A different binding order, image or
+        # baked ramp requires fresh descriptors, including the trailing HDRI.
+        # A changed material map also requires new per-triangle material IDs.
+        if (mat_map != _ignis_mat_name_to_index or
+                scene_export.texture_bindings(textures) != _ignis_texture_bindings):
+            return False
 
-        new_tex_names = tuple(t["name"] for t in textures_list)
-        if new_tex_names != _ignis_last_tex_names:
-            if _ignis_tex_manager is not None:
-                dll_wrapper.destroy_texture_manager(_ignis_tex_manager)
-                _ignis_tex_manager = None
-            if textures_list:
-                _ignis_tex_manager = dll_wrapper.create_texture_manager()
-                if _ignis_tex_manager:
-                    tex_buffers = []
-                    for tex_info in textures_list:
-                        data_bytes = tex_info["data"]
-                        data_np = np.frombuffer(data_bytes, dtype=np.uint8).copy()
-                        tex_buffers.append(data_np)
-                        tex_dxgi = tex_info.get("dxgi_format", 0)
-                        dll_wrapper.texture_manager_add(
-                            _ignis_tex_manager,
-                            tex_info["name"],
-                            data_np.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                            len(data_bytes),
-                            tex_info["width"], tex_info["height"],
-                            1, tex_dxgi,
-                        )
-                    ok = dll_wrapper.texture_manager_upload_all(_ignis_tex_manager)
-                    if ok:
-                        dll_wrapper.update_texture_descriptors(_ignis_tex_manager)
-                    del tex_buffers
-            _ignis_last_tex_names = new_tex_names
-
-        mat_count = max(len(mat_name_to_index), 1)
-        dll_wrapper.upload_materials(materials_data, mat_count)
-        _ignis_mat_name_to_index = dict(mat_name_to_index)
-        _ignis_materials_dirty = False
+        dll_wrapper.upload_materials(materials_data, max(len(mat_map), 1))
         _ignis_frame_index = 0
-
-        dt = time.perf_counter() - t0
-        _log(f" Materials update: {mat_count} mat ({len(textures_list)} tex) -- {dt:.3f}s")
+        dll_wrapper.set_int("reset_history", 1)
+        return True
 
     # ------------------------------------------------------------------
     # Incremental mesh upload (Cycles-style live editing)
@@ -1552,9 +1481,9 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
     def _upload_new_objects(self, depsgraph, new_objects):
         """Upload new objects incrementally (Cycles-style live editing).
 
-        new_objects: dict of obj_name → (obj, instance) for objects not yet in BLAS.
+        new_objects: dict of object key to original object for newly added meshes.
         """
-        global _ignis_blas_handles, _ignis_obj_to_mesh, _ignis_materials_dirty
+        global _ignis_blas_handles, _ignis_obj_to_mesh, _ignis_materials_dirty, _ignis_frame_index
         import numpy as np
 
         t0 = time.perf_counter()
@@ -1563,11 +1492,12 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         unique_meshes = {}
         instances = []
         obj_to_mesh = {}
-        for obj_name, (obj, inst) in new_objects.items():
-            mesh_key = obj.name
+        for obj_name, obj in new_objects.items():
+            mesh_key = obj_name
             obj_to_mesh[obj_name] = mesh_key
             if mesh_key in unique_meshes:
                 continue
+            eval_obj = None
             try:
                 eval_obj = obj.evaluated_get(depsgraph)
                 mesh = eval_obj.to_mesh()
@@ -1575,7 +1505,6 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     continue
                 mesh.calc_loop_triangles()
                 if len(mesh.loop_triangles) == 0:
-                    eval_obj.to_mesh_clear()
                     continue
                 tri_count = len(mesh.loop_triangles)
                 raw_vert_count = tri_count * 3
@@ -1613,13 +1542,15 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     "tri_count": tri_count,
                     "tri_material_indices": tri_mat_indices,
                 }
-                eval_obj.to_mesh_clear()
                 instances.append({
                     "mesh_key": mesh_key,
                     "material_slots": [s.material for s in obj.material_slots],
                 })
             except Exception:
                 _log_exception(f"incremental export '{obj_name}'")
+            finally:
+                if eval_obj is not None:
+                    eval_obj.to_mesh_clear()
 
         uploaded = 0
         for obj_name in new_objects:
@@ -1668,12 +1599,16 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     tri_mat = mdata.get("tri_material_indices")
                     if tri_mat is not None:
                         clamped = np.clip(tri_mat, 0, n_slots - 1)
-                        global_ids = np.array([slot_to_global[m] for m in clamped], dtype=np.uint32)
+                        global_ids = np.asarray(slot_to_global, dtype=np.uint32)[clamped]
                         dll_wrapper.upload_mesh_primitive_materials(
                             blas_handle, global_ids, mdata["tri_count"])
                     break
 
             _ignis_blas_handles[mesh_key] = blas_handle
+            _ignis_mesh_signatures.pop(mesh_key, None)
+            obj_ref = bpy.data.objects.get(mesh_key)
+            if obj_ref and obj_ref.data:
+                _ignis_mesh_to_objkeys.setdefault(obj_ref.data.name, []).append(mesh_key)
             uploaded += 1
             _log(f"  Incremental BLAS: '{mesh_key}' ({mdata['tri_count']} tris) -> handle {blas_handle}")
 
@@ -1690,113 +1625,38 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         _log(f"  Incremental upload: {uploaded} new, {len(new_objects) - uploaded} shared -- {dt:.3f}s")
 
     # ------------------------------------------------------------------
-    # TLAS-only rebuild (cheap)
-    # ------------------------------------------------------------------
-
-    def _rebuild_tlas(self, depsgraph):
-        global _ignis_tlas_dirty, _ignis_objects_dirty, _ignis_instance_count, _ignis_frame_index
-        global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
-
-        t0 = time.perf_counter()
-        instances = []
-        for inst in depsgraph.object_instances:
-            obj = inst.object
-            if obj.type != 'MESH':
-                continue
-            mesh_key = _ignis_obj_to_mesh.get(obj.name)
-            if not mesh_key or mesh_key not in _ignis_blas_handles:
-                continue
-            xform = scene_export._matrix_to_3x4_row_major(inst.matrix_world)
-            instances.append((mesh_key, xform))
-
-        if instances:
-            count = len(instances)
-            InstanceArray = TLASInstance * count
-            tlas_arr = InstanceArray()
-            for i, (mesh_key, xform) in enumerate(instances):
-                blas_idx = _ignis_blas_handles[mesh_key]
-                tlas_arr[i].blasIndex = blas_idx
-                for j in range(12):
-                    tlas_arr[i].transform[j] = xform[j]
-                tlas_arr[i].customIndex = blas_idx  # indexes geometryMetadata[], NOT instance
-                tlas_arr[i].mask = 0xFF
-            dll_wrapper.build_tlas(tlas_arr, count)
-
-        sun = scene_export.export_sun(depsgraph)
-        if sun["sun_intensity"] <= 0.0 and _ignis_hdri_sun:
-            sun = _ignis_hdri_sun
-        dll_wrapper.set_float("sun_elevation", sun["sun_elevation"])
-        dll_wrapper.set_float("sun_azimuth", sun["sun_azimuth"])
-        dll_wrapper.set_float("sun_intensity", sun["sun_intensity"])
-        sun_color = sun.get("sun_color", (1.0, 1.0, 1.0))
-        dll_wrapper.set_float("sun_color_r", sun_color[0])
-        dll_wrapper.set_float("sun_color_g", sun_color[1])
-        dll_wrapper.set_float("sun_color_b", sun_color[2])
-        dll_wrapper.set_float("sun_size", sun.get("sun_size", 0.009512))
-        dll_wrapper.set_float("sun_disc_intensity", sun.get("sun_disc_intensity", 1.0))
-        dll_wrapper.set_float("air_density", sun.get("air_density", 1.0))
-        dll_wrapper.set_float("dust_density", sun.get("dust_density", 1.0))
-        dll_wrapper.set_float("ozone_density", sun.get("ozone_density", 1.0))
-        dll_wrapper.set_float("altitude", sun.get("altitude", 0.0))
-
-        # Re-sync point/spot/area lights (in case a light was moved/added)
-        light_data = scene_export.export_lights(depsgraph)
-        n_lights = len(light_data) // 16
-        dll_wrapper.upload_lights(light_data, n_lights)
-
-        _ignis_tlas_dirty = False
-        _ignis_objects_dirty = False
-        _ignis_changed_objects = set()
-        _ignis_cached_tlas = []  # invalidate — full sync will rebuild
-        _ignis_objkey_to_tlas = {}
-        _ignis_instance_count = len(instances)
-        _ignis_frame_index = 0
-
-        dt = time.perf_counter() - t0
-        _log(f" TLAS rebuild: {len(instances)} instances -- {dt:.3f}s")
-
-    # ------------------------------------------------------------------
     # RenderEngine callbacks
     # ------------------------------------------------------------------
 
     def view_draw(self, context, depsgraph):
         """Called on every viewport redraw."""
-        global _ignis_frame_index, _ignis_full_dirty, _ignis_materials_dirty, _ignis_tlas_dirty
+        global _ignis_frame_index, _ignis_full_dirty, _ignis_materials_dirty
         global _load_stage, _ignis_instance_count, _load_start_time
-        global _ignis_last_draw_time, _ignis_init_config
-        global _ignis_float_buffer, _ignis_gpu_texture
+        global _ignis_last_draw_time, _lighting_dirty, _restart_requested
+        global _ignis_byte_buffer, _ignis_gpu_texture
+        global _load_error
 
         region = context.region
         w, h = region.width, region.height
         self._last_w, self._last_h = w, h
 
-        # ── Resume detection: user switched back from Solid/Wireframe ──
-        # Threshold must be high enough that normal Blender stalls (heavy scenes,
-        # depsgraph evaluation, UI layout changes) don't trigger false resumes.
+        if w < 32 or h < 32:
+            return
+        if _load_error:
+            loading_screen.draw(w, h, _load_error, 0.0)
+            return
         now = time.perf_counter()
-        if _ignis_initialized and _load_stage == LOAD_IDLE and _ignis_last_draw_time > 0:
-            gap = now - _ignis_last_draw_time
-            if gap > 3.0:
-                _log(f"Resume after {gap:.1f}s pause")
-                # Check if restart-worthy settings changed while paused
-                needs_restart = False
-                try:
-                    cur = _capture_restart_config(context.scene)
-                    if cur != _ignis_init_config:
-                        changed = [k for k in cur if cur[k] != _ignis_init_config.get(k)]
-                        _log(f"  Config changed: {changed} — full restart")
-                        needs_restart = True
-                except Exception:
-                    pass
-
-                if needs_restart:
-                    _ignis_shutdown()
-                    # Fall through to first-contact init below
-                else:
-                    # Same config — just reset denoiser for clean start
-                    _ignis_frame_index = 0
-                    dll_wrapper.set_int("reset_history", 1)
-                    _log("  Resumed (denoiser reset)")
+        if _ignis_initialized and _load_stage == LOAD_IDLE:
+            if _restart_requested:
+                _ignis_shutdown()
+            elif _last_scene != context.scene.session_uid:
+                _ignis_full_dirty = True
+            elif now - _ignis_last_draw_time > 3.0:
+                _ignis_frame_index = 0
+                _lighting_dirty = True
+                dll_wrapper.set_int("reset_history", 1)
+        if _load_stage == LOAD_IDLE:
+            _restart_requested = False
         _ignis_last_draw_time = now
 
         # ── First contact: capture viewport and start cross-fade ──
@@ -1816,107 +1676,42 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             except Exception:
                 _log_exception("view_draw -> _tick_staged_load")
                 _load_stage = LOAD_IDLE
-                _ignis_full_dirty = False  # prevent infinite reload loop
                 done = True
+            if done and _load_progress < 1.0:
+                _load_error = "Load failed. Check ignis-rt.log and use Reload Scene."
+                _ignis_full_dirty = True
             self.tag_redraw()
             return
 
-        # ── Full scene upload needed? Start staged loading with fade-in ──
         if _ignis_full_dirty:
-            now = time.perf_counter()
-            time_since_last = now - _ignis_last_full_upload if _ignis_last_full_upload > 0 else 999.0
-            if _ignis_last_full_upload == 0 or time_since_last >= 5.0:
-                _log(f"full_dirty triggered ({time_since_last:.1f}s since last)")
-                self._begin_staged_load(depsgraph)
-                loading_screen.draw(w, h, "Preparing scene...", 0.0)
-                self.tag_redraw()
-                return
-            else:
-                _ignis_full_dirty = False
+            self._begin_staged_load(depsgraph)
+            loading_screen.draw(w, h, "Preparing scene...", 0.0)
+            self.tag_redraw()
+            return
 
-        # ── Fast incremental updates (no loading screen needed) ──
+        # Snapshot changes before the incremental paths consume their flags.
+        editing = _ignis_materials_dirty
         if _ignis_materials_dirty:
-            # Re-export material parameters + Node VM bytecode.
-            # Uses existing material/texture index mapping to keep BLAS IDs valid.
-            # GPU is idle here (vkWaitForFences completed in RenderFrameRT).
-            _log("material live update triggered")
-            global _ignis_mat_name_to_index
-            import ctypes as _ct
+            _ignis_materials_dirty = False
             try:
-                materials_data, mat_map, tex_list = scene_export.export_materials(
-                    depsgraph, hidden_objects=_ignis_hidden_objects,
-                    existing_mapping=_ignis_mat_name_to_index)
-                # Safety: if material count changed (rename/add/delete), trigger full reload
-                if len(mat_map) != len(_ignis_mat_name_to_index):
-                    _log(f"Material count changed ({len(_ignis_mat_name_to_index)} -> {len(mat_map)}), full reload")
-                    _ignis_materials_dirty = False
-                    _ignis_full_dirty = True
-                    _load_stage = LOAD_FADEIN
-                    _load_start_time = time.perf_counter()
+                if not self._update_materials(depsgraph):
+                    _log("Material IDs or texture bindings changed, rebuilding scene")
+                    self._begin_staged_load(depsgraph)
+                    self.tag_redraw()
                     return
-                # Upload material buffer (parameters + VM bytecode)
-                dll_wrapper.upload_materials(materials_data, len(mat_map))
-                # Upload any NEW textures (e.g., ramp bakes from node changes)
-                if _ignis_tex_manager and tex_list:
-                    for tex_info in tex_list:
-                        if tex_info.get("data") is None:
-                            scene_export.extract_texture_bytes(tex_info)
-                        if tex_info.get("data") is not None and tex_info.get("_uploaded") is None:
-                            data_bytes = tex_info["data"]
-                            data_np = np.frombuffer(data_bytes, dtype=np.uint8).copy()
-                            tex_dxgi = tex_info.get("dxgi_format", 0)
-                            dll_wrapper.texture_manager_add(
-                                _ignis_tex_manager, tex_info["name"],
-                                data_np.ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
-                                len(data_bytes), tex_info["width"], tex_info["height"],
-                                1, tex_dxgi)
-                            tex_info["_uploaded"] = True
-                    dll_wrapper.texture_manager_upload_all(_ignis_tex_manager)
-                    dll_wrapper.update_texture_descriptors(_ignis_tex_manager)
-                _ignis_mat_name_to_index = mat_map
-                _ignis_frame_index = 0
-                dll_wrapper.set_int("reset_history", 1)
             except Exception:
                 _log_exception("material live update")
-            _ignis_materials_dirty = False
-        elif _ignis_tlas_dirty:
-            self._rebuild_tlas(depsgraph)
-        # ── Light sync (every frame — cheap) ──
-        sun = scene_export.export_sun(depsgraph)
-        if sun["sun_intensity"] <= 0.0 and _ignis_hdri_sun:
-            sun = _ignis_hdri_sun
-        dll_wrapper.set_float("sun_elevation", sun["sun_elevation"])
-        dll_wrapper.set_float("sun_azimuth", sun["sun_azimuth"])
-        dll_wrapper.set_float("sun_intensity", sun["sun_intensity"])
-        sun_color = sun.get("sun_color", (1.0, 1.0, 1.0))
-        dll_wrapper.set_float("sun_color_r", sun_color[0])
-        dll_wrapper.set_float("sun_color_g", sun_color[1])
-        dll_wrapper.set_float("sun_color_b", sun_color[2])
-        dll_wrapper.set_float("sun_size", sun.get("sun_size", 0.009512))
-        dll_wrapper.set_float("sun_disc_intensity", sun.get("sun_disc_intensity", 1.0))
-        dll_wrapper.set_float("air_density", sun.get("air_density", 1.0))
-        dll_wrapper.set_float("dust_density", sun.get("dust_density", 1.0))
-        dll_wrapper.set_float("ozone_density", sun.get("ozone_density", 1.0))
-        dll_wrapper.set_float("altitude", sun.get("altitude", 0.0))
-
-        light_data = scene_export.export_lights(depsgraph)
-        n_lights = len(light_data) // 16
-        dll_wrapper.upload_lights(light_data, n_lights)
-
-        # Track light count — emissive re-export is done in FINALIZE only (not per-frame)
-        global _ignis_last_light_count
-        _ignis_last_light_count = n_lights
+        editing |= _sync_lighting(depsgraph)
 
         # ── Deformation + Transform sync globals ──
-        global _ignis_deformed_meshes, _ignis_vert_hashes
-        global _ignis_last_transforms, _ignis_obj_to_mesh, _ignis_objects_dirty
+        global _ignis_deformed_meshes
+        global _ignis_obj_to_mesh, _ignis_objects_dirty
         global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
         global _ignis_instance_count, _ignis_parent_groups, _ignis_direct_objects
 
-        # ── Deformation sync (BLAS rebuild for deformed meshes) ──
-        # _ignis_deformed_meshes is populated by _on_depsgraph_update handler.
-        # We compare vertex hashes to avoid unnecessary rebuilds for transform-only changes.
+        # ── Deformation sync ──
         if _ignis_deformed_meshes and _ignis_blas_handles:
+            from .deformation import sync_mesh
             deformed = _ignis_deformed_meshes
             _ignis_deformed_meshes = set()
             for obj_key in deformed:
@@ -1927,90 +1722,25 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     obj_ref = bpy.data.objects.get(obj_key)
                     if obj_ref is None:
                         continue
-                    eval_obj = depsgraph.id_eval_get(obj_ref)
-                    mesh = eval_obj.to_mesh()
-                    if mesh is None:
-                        continue
-                    # Quick hash on first 32 verts to detect geometry change cheaply
-                    vert_count = len(mesh.vertices)
-                    sample_n = min(vert_count, 32) * 3
-                    sample_buf = np.empty(sample_n, dtype=np.float32)
-                    mesh.vertices[:min(vert_count, 32)].foreach_get('co', sample_buf)
-                    vhash = hash(sample_buf.tobytes())
-                    old_hash = _ignis_vert_hashes.get(obj_key)
-                    if vhash == old_hash:
-                        eval_obj.to_mesh_clear()
-                        continue
-                    _ignis_vert_hashes[obj_key] = vhash
-                    # Full vertex extraction (geometry actually changed)
-                    positions = np.empty(vert_count * 3, dtype=np.float32)
-                    mesh.vertices.foreach_get('co', positions)
-                    _ignis_vert_hashes[obj_key] = vhash
-                    # Unroll vertices per-triangle (same layout as initial export)
-                    if len(mesh.loop_triangles) == 0:
-                        mesh.calc_loop_triangles()
-                    tri_count = len(mesh.loop_triangles)
-                    n_unrolled = tri_count * 3
-                    tri_verts = np.empty(n_unrolled, dtype=np.int32)
-                    mesh.loop_triangles.foreach_get('vertices', tri_verts)
-                    tri_loops = np.empty(n_unrolled, dtype=np.int32)
-                    mesh.loop_triangles.foreach_get('loops', tri_loops)
-
-                    # Map persistent staging buffer (zero-copy: Python writes directly)
-                    import ctypes as _ct
-                    ptr = dll_wrapper.map_blas_deform_staging(blas_idx, n_unrolled)
-                    if ptr:
-                        # Layout: [pos: N*3*f32] [norm: N*3*f32] [uv: N*2*f32]
-                        pos_n = n_unrolled * 3
-                        norm_n = n_unrolled * 3
-                        uv_n = n_unrolled * 2
-                        staging = np.ctypeslib.as_array(
-                            (_ct.c_float * (pos_n + norm_n + uv_n)).from_address(ptr))
-                        pos_view = staging[:pos_n].reshape(-1, 3)
-                        norm_view = staging[pos_n:pos_n + norm_n].reshape(-1, 3)
-                        uv_view = staging[pos_n + norm_n:].reshape(-1, 2)
-
-                        # Write positions directly to staging (no intermediate array)
-                        all_pos = positions.reshape(-1, 3)
-                        pos_view[:] = all_pos[tri_verts]
-
-                        # Write per-corner normals directly to staging
-                        all_loop_normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
-                        try:
-                            mesh.corner_normals.foreach_get("vector", all_loop_normals)
-                        except (AttributeError, RuntimeError):
-                            mesh.calc_normals_split()
-                            mesh.loops.foreach_get("normal", all_loop_normals)
-                        norm_view[:] = all_loop_normals.reshape(-1, 3)[tri_loops]
-
-                        # Write UVs directly to staging
-                        uv_layer = mesh.uv_layers.active
-                        if uv_layer:
-                            all_uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-                            uv_layer.data.foreach_get('uv', all_uvs)
-                            uv_view[:] = all_uvs.reshape(-1, 2)[tri_loops]
-                        else:
-                            uv_view[:] = 0.0
-
-                        # DMA staging → GPU + BLAS rebuild (no memcpy in C++)
-                        dll_wrapper.commit_blas_deform(blas_idx)
-                    else:
-                        # Fallback: non-zero-copy path
-                        all_pos = positions.reshape(-1, 3)
-                        unrolled_pos = all_pos[tri_verts].flatten().astype(np.float32)
-                        unrolled_idx = np.arange(n_unrolled, dtype=np.uint32)
-                        dll_wrapper.refit_blas(blas_idx, unrolled_pos, n_unrolled,
-                                              unrolled_idx, n_unrolled)
-
-                    eval_obj.to_mesh_clear()
-                    # Rebuild TLAS to update geometry metadata pointers
-                    _ignis_objects_dirty = True
+                    previous = _ignis_mesh_signatures.get(obj_key)
+                    signature = sync_mesh(depsgraph.id_eval_get(obj_ref), blas_idx,
+                                          dll_wrapper, _ignis_mat_name_to_index, previous)
+                    if signature != previous:
+                        _ignis_mesh_signatures[obj_key] = signature
+                        # All updated BLAS addresses go into a single TLAS rebuild.
+                        _ignis_objects_dirty = True
                 except Exception:
+                    # A failed native rebuild can invalidate the previous BLAS.
+                    # Never trace a frame with those stale device addresses.
                     _log_exception(f"deformation refit '{obj_key}'")
+                    self._begin_staged_load(depsgraph)
+                    self.tag_redraw()
+                    return
 
         # ── Transform sync ──
         _need_full_sync = _ignis_objects_dirty
         _changed = _ignis_changed_objects
+        editing |= bool(_need_full_sync or _changed)
         _ignis_objects_dirty = False
         _ignis_changed_objects = set()
         global _ignis_frames_since_sync
@@ -2018,6 +1748,8 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         # No periodic forced sync — rely on depsgraph/undo handlers to flag changes.
         # The old periodic sync iterated all objects every N frames causing stutters.
 
+        if _changed and not (_ignis_parent_groups or _ignis_direct_objects):
+            _need_full_sync = True
         if _ignis_blas_handles is not None and (_need_full_sync or _changed):
             _ignis_frames_since_sync = 0
 
@@ -2057,7 +1789,8 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     if not _need_full_sync and all_indices:
                         idx_arr = np.array(all_indices, dtype=np.uint32)
                         xfm_arr = np.concatenate(all_transforms, axis=0).flatten().astype(np.float32)
-                        dll_wrapper.update_instance_transforms(idx_arr, xfm_arr, len(all_indices))
+                        if not dll_wrapper.update_instance_transforms(idx_arr, xfm_arr, len(all_indices)):
+                            _need_full_sync = True
                         # No frame_index reset — DLSS RR handles motion via motion vectors
                 except Exception:
                     _log_exception("hierarchy transform sync")
@@ -2107,7 +1840,7 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                             _parent_children_sync.setdefault(pname, []).append((tlas_idx, parent_vk, child_vk))
                     else:
                         if obj_key not in _ignis_known_objects and obj_key not in new_objects:
-                            new_objects[obj_key] = (obj, inst)
+                            new_objects[obj_key] = obj.original
 
                 if new_objects:
                     try:
@@ -2120,13 +1853,18 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     _parent_children_sync = {}
                     for inst in depsgraph.object_instances:
                         obj = inst.object
-                        if obj.type != 'MESH':
+                        if obj.type != 'MESH' or not inst.show_self or obj.hide_viewport:
                             continue
-                        mesh_key = _ignis_obj_to_mesh.get(obj.name)
+                        if not inst.is_instance and (obj.name in _ignis_hidden_objects or obj.hide_get()):
+                            continue
+                        if not getattr(obj, 'visible_camera', True):
+                            continue
+                        obj_key = f"{obj.library.filepath}:{obj.name}" if obj.library else obj.name
+                        mesh_key = _ignis_obj_to_mesh.get(obj_key)
                         if mesh_key and mesh_key in _ignis_blas_handles:
                             xform = scene_export._matrix_to_3x4_row_major(inst.matrix_world)
                             tlas_idx = len(cur_instances)
-                            cur_instances.append((mesh_key, obj.name, xform))
+                            cur_instances.append((mesh_key, obj_key, xform))
                             if inst.is_instance and inst.parent:
                                 pname = inst.parent.name
                                 parent_vk = scene_export.COORD_CONV @ np.array(inst.parent.matrix_world, dtype=np.float32)
@@ -2172,39 +1910,30 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                             tlas_arr[i].transform[j] = xform[j]
                         tlas_arr[i].customIndex = blas_idx
                         tlas_arr[i].mask = 0xFF
-                    dll_wrapper.build_tlas(tlas_arr, count)
+                    if not dll_wrapper.build_tlas(tlas_arr, count):
+                        _log("Failed to refresh acceleration structure, reloading scene")
+                        self._begin_staged_load(depsgraph)
+                        self.tag_redraw()
+                        return
                     if count != _ignis_instance_count or new_objects:
                         _ignis_frame_index = 0
                         dll_wrapper.set_int("reset_history", 1)
                     _ignis_instance_count = count
+                else:
+                    _ignis_instance_count = 0
 
                 if _ignis_frame_index < 2:
                     _log(f"  sync: {_sync_obj_count} mesh objects, {len(cur_instances)} known, {len(new_objects)} new")
+
+        # Do not keep displaying the last object's stale acceleration structure.
+        if not _ignis_instance_count:
+            gpu.state.active_framebuffer_get().clear(color=(0.04, 0.04, 0.04, 1.0))
+            return
 
         # Measure Blender overhead (time between view_draw calls)
         from . import perf_overlay as _prf
         _prf.end("blender")    # end of gap since last view_draw
         _prf.begin("blender")  # start measuring gap for next frame
-
-        # FPS limiter / V-Sync
-        props = context.scene.ignis_rt
-        fps_limit = props.fps_limit
-        if props.vsync:
-            # Detect monitor refresh rate (fallback 60Hz)
-            try:
-                dm = ctypes.wintypes.DEVMODE()
-                dm.dmSize = ctypes.sizeof(dm)
-                ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm))
-                fps_limit = dm.dmDisplayFrequency if dm.dmDisplayFrequency > 0 else 60
-            except Exception:
-                fps_limit = 60
-        if fps_limit > 0:
-            min_frame_time = 1.0 / fps_limit
-            now = time.perf_counter()
-            if _fps_times:
-                elapsed = now - _fps_times[-1]
-                if elapsed < min_frame_time:
-                    time.sleep(min_frame_time - elapsed)
 
         # CPU profiling
         from . import perf_overlay as _prf
@@ -2212,8 +1941,6 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
         # Sync scene properties
         props = context.scene.ignis_rt
-        dll_wrapper.set_int("max_bounces", props.max_bounces)
-        dll_wrapper.set_int("spp", props.samples_per_pixel)
         dll_wrapper.set_int("hybrid_rasterization", 1 if props.hybrid_rasterization else 0)
         dll_wrapper.set_int("backface_culling", 1 if props.backface_culling else 0)
         dll_wrapper.set_int("restir_di", 1 if props.restir_di else 0)
@@ -2331,36 +2058,17 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         try:
             cam = scene_export.export_camera(context)
 
-            # Detect large camera jumps (viewport navigation without scene camera)
-            # and reset denoiser history to prevent frame mixing/ghosting.
-            global _ignis_prev_view_hash, _ignis_gc_disabled
-            _view_hash = sum(cam["view"][i] for i in (0, 5, 10, 12, 13, 14))
-            if '_ignis_prev_view_hash' not in dir():
-                _ignis_prev_view_hash = _view_hash
-                _ignis_gc_disabled = False
-            _camera_moved = abs(_view_hash - _ignis_prev_view_hash) > 0.001
-            if _camera_moved:
+            navigating = getattr(context.region_data, "is_navigating", False)
+            playing = bool(context.screen and context.screen.is_animation_playing)
+            moving, cut = _motion.update(
+                now, cam, context.scene.frame_current_final,
+                navigating or playing, editing, props.settle_delay)
+            if cut:
                 dll_wrapper.set_int("reset_history", 1)
                 _ignis_frame_index = 0
-                # Disable Python GC during active camera movement to prevent stutters.
-                # GC pauses (~5-50ms) cause visible micro-hitches at 30+ fps.
-                if not _ignis_gc_disabled:
-                    import gc
-                    gc.disable()
-                    _ignis_gc_disabled = True
-            elif _ignis_gc_disabled:
-                # Camera stopped — run GC now (safe, no visual impact)
-                import gc
-                gc.collect()
-                gc.enable()
-                _ignis_gc_disabled = False
-            _ignis_prev_view_hash = _view_hash
-
-            dll_wrapper.set_camera(
-                cam["view_inv"], cam["proj_inv"],
-                cam["view"], cam["proj"],
-                _ignis_frame_index,
-            )
+            spp, bounces = realtime.sampling(props, moving)
+            dll_wrapper.set_int("spp", spp)
+            dll_wrapper.set_int("max_bounces", bounces)
 
             # DOF settings
             dll_wrapper.set_float("dof_aperture", cam.get("dof_aperture", 0.0))
@@ -2368,6 +2076,12 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             dll_wrapper.set_int("dof_blades", cam.get("dof_blades", 0))
             dll_wrapper.set_float("dof_rotation", cam.get("dof_rotation", 0.0))
             dll_wrapper.set_float("dof_ratio", cam.get("dof_ratio", 1.0))
+
+            dll_wrapper.set_camera(
+                cam["view_inv"], cam["proj_inv"],
+                cam["view"], cam["proj"],
+                _ignis_frame_index,
+            )
 
             # Render
             _prf.end("render")
@@ -2385,27 +2099,32 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             # Display
             _prf.begin("interop")
             try:
-                gl_ok = dll_wrapper.draw_gl(w, h)
+                # Vulkan Blender has no active WGL context. Use the same
+                # path tracer and present via Blender's GPU API instead.
+                gl_ok = gpu.platform.backend_type_get() == 'OPENGL' and dll_wrapper.draw_gl(w, h)
             except Exception as _gl_err:
                 _log(f"draw_gl error: {_gl_err}")
                 _ignis_rendering = False
                 return
             _ignis_rendering = False
             if not gl_ok:
-                # Final fallback: legacy LDR readback of the already tonemapped interop image
+                # GPUTexture requires a FLOAT buffer. Transfer four bytes,
+                # not four floats, per pixel. Set the unused alpha byte to
+                # 0x3f so every RGB bit pattern represents a finite float.
                 rw = dll_wrapper.get_int("render_width") or w
                 rh = dll_wrapper.get_int("render_height") or h
                 pixel_count = rw * rh
-                needed = pixel_count * 4
-                if _ignis_float_buffer is None or len(_ignis_float_buffer) < needed:
-                    _ignis_float_buffer = (ctypes.c_float * needed)()
-                ok = dll_wrapper.readback_float(_ignis_float_buffer, pixel_count)
+                if _ignis_byte_buffer is None or len(_ignis_byte_buffer) != pixel_count:
+                    _ignis_byte_buffer = np.empty((pixel_count, 4), dtype=np.uint8)
+                ok = dll_wrapper.readback(_ignis_byte_buffer.ctypes.data, _ignis_byte_buffer.nbytes)
                 if ok:
-                    gpu_buf = gpu.types.Buffer('FLOAT', [pixel_count * 4], _ignis_float_buffer)
-                    _ignis_gpu_texture = gpu.types.GPUTexture((rw, rh), format='RGBA32F', data=gpu_buf)
+                    _ignis_byte_buffer[:, 3] = 0x3f
+                    pixels = _ignis_byte_buffer.view(np.float32).ravel()
+                    gpu_buf = gpu.types.Buffer('FLOAT', pixel_count, pixels)
+                    _ignis_gpu_texture = gpu.types.GPUTexture((rw, rh), format='R32F', data=gpu_buf)
                     _draw_texture_flipped(_ignis_gpu_texture, w, h)
                     if _ignis_frame_index < 3:
-                        _log(f"LDR fallback readback OK ({rw}x{rh} -> {w}x{h})")
+                        _log(f"Blender GPU presentation OK ({rw}x{rh} -> {w}x{h})")
                 elif _ignis_gpu_texture is not None:
                     _draw_texture_flipped(_ignis_gpu_texture, w, h)
 
@@ -2431,12 +2150,12 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             from . import perf_overlay
             perf_overlay.draw_gpu_profiler(w, h, _fps_mode != 'OFF', _fps_mode, _fps_pos)
 
-        # Always request next frame — NRD needs continuous accumulation to converge
-        self.tag_redraw()
+        # Keep refining the image without sleeping on Blender's UI thread.
+        _request_frame(self, context, props, now)
 
     # Final render (F12)
     def update(self, data, depsgraph):
         pass
 
     def render(self, depsgraph):
-        pass
+        self.report({'ERROR'}, "Ignis RT is a viewport engine. Use Cycles or EEVEE for F12.")

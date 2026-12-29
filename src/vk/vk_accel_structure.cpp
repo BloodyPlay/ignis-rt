@@ -66,6 +66,13 @@ void AccelStructureBuilder::ClearBLAS() {
     if (!context_) return;
     VkDevice device = context_->GetDevice();
 
+    for (auto& entry : deformStagings_) {
+        auto& staging = entry.second;
+        if (staging.mapped) vkUnmapMemory(device, staging.buffer.memory);
+        DestroyAccelBuffer(staging.buffer);
+    }
+    deformStagings_.clear();
+
     for (auto& blas : blasList_) {
         if (blas.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR_) {
             vkDestroyAccelerationStructureKHR_(device, blas.handle, nullptr);
@@ -75,6 +82,7 @@ void AccelStructureBuilder::ClearBLAS() {
         DestroyAccelBuffer(blas.indexBuf);
         DestroyAccelBuffer(blas.normalBuf);
         DestroyAccelBuffer(blas.uvBuf);
+        DestroyAccelBuffer(blas.colorBuf);
         DestroyAccelBuffer(blas.primMaterialBuf);
         DestroyAccelBuffer(blas.primYBoundsBuf);
     }

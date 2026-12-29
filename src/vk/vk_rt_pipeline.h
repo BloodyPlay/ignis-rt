@@ -366,6 +366,7 @@ private:
     // Material SSBO (binding 4)
     VkBuffer materialBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory materialMemory_ = VK_NULL_HANDLE;
+    uint32_t materialCount_ = 0;
     // Pick buffer SSBO (binding 17)
     VkBuffer pickBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory pickMemory_ = VK_NULL_HANDLE;

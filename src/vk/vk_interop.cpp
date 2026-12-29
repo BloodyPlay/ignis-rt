@@ -295,6 +295,10 @@ bool Interop::EnsureReadbackBuffer() {
     VkDevice device = context_->GetDevice();
     uint32_t imageSize = width_ * height_ * 4;
 
+    // The first host-visible heap may be write-combined. Reading that heap
+    // back to Blender costs much more than reading cached system memory.
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(context_->GetPhysicalDevice(), &memory);
     for (int i = 0; i < 2; i++) {
         VkBufferCreateInfo bufInfo{};
         bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -313,6 +317,16 @@ bool Interop::EnsureReadbackBuffer() {
         allocInfo.allocationSize = memReqs.size;
         allocInfo.memoryTypeIndex = context_->FindMemoryType(memReqs.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        constexpr auto desired = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t t = 0; t < memory.memoryTypeCount; ++t) {
+            if ((memReqs.memoryTypeBits & (1u << t)) &&
+                (memory.memoryTypes[t].propertyFlags & desired) == desired) {
+                allocInfo.memoryTypeIndex = t;
+                break;
+            }
+        }
 
         if (vkAllocateMemory(device, &allocInfo, nullptr, &readbackMemory_[i]) != VK_SUCCESS) {
             vkDestroyBuffer(device, readbackBuffer_[i], nullptr);
@@ -386,8 +400,9 @@ bool Interop::CopyReadbackResult(void* outData, uint32_t bufferSize, VkDevice de
     }
     if (!outData) return false;
 
-    // Read from the buffer NOT being written (previous frame's data)
-    uint32_t readIdx = readbackWriteIdx_;  // after swap, this is the next write target = previous read
+    // RecordReadbackCopy already advanced the write index. Use the frame
+    // that just completed so Vulkan Blender does not display a stale frame.
+    uint32_t readIdx = 1 - readbackWriteIdx_;
     if (!readbackMapped_[readIdx]) {
         Log(L"[VK Interop] CopyReadback: mapped[%u]=null\n", readIdx);
         return false;
@@ -833,7 +848,7 @@ void Interop::DrawGL(uint32_t viewportW, uint32_t viewportH) {
     gl.Disable(GL_FRAMEBUFFER_SRGB);
 
     // Draw fullscreen triangle — read from the COMPLETED frame (readIdx)
-    // vkQueueWaitIdle in ignis_draw_gl ensures Vulkan finished writing before we read.
+    // RenderFrameRT waits on the submit fence before swapping the image.
     uint32_t readIdx = 1 - writeIdx_;
     GLuint readTex = glTexture_[readIdx] ? glTexture_[readIdx] : glTexture_[0];
     gl.UseProgram(glShaderProgram_);

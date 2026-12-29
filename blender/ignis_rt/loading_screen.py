@@ -204,7 +204,7 @@ def _get_fire_shader():
         del iface, info
     except Exception as e:
         import traceback
-        err_path = os.path.join(os.path.expanduser("~"), "ignis-shader-error.txt")
+        err_path = os.path.join(bpy.utils.user_resource("CONFIG", path="ignis_rt", create=True), "ignis-shader-error.txt")
         with open(err_path, "w") as f:
             f.write(f"Fire shader error: {e}\n\n")
             traceback.print_exc(file=f)
@@ -312,7 +312,7 @@ def _get_bar_shader():
         del iface, info
     except Exception as e:
         import traceback
-        err_path = os.path.join(os.path.expanduser("~"), "ignis-shader-error.txt")
+        err_path = os.path.join(bpy.utils.user_resource("CONFIG", path="ignis_rt", create=True), "ignis-shader-error.txt")
         with open(err_path, "w") as f:
             f.write(f"Bar shader error: {e}\n\n")
             traceback.print_exc(file=f)
@@ -614,7 +614,7 @@ def draw(w, h, status="", progress=0.0):
             _draw_progress_bar(shader, cx, spinner_y, progress, fade)
         except Exception as _e:
             import traceback
-            _ep = os.path.join(os.path.expanduser("~"), "ignis-bar-draw-error.txt")
+            _ep = os.path.join(bpy.utils.user_resource("CONFIG", path="ignis_rt", create=True), "ignis-bar-draw-error.txt")
             with open(_ep, "w") as _ef:
                 _ef.write(f"Bar draw error: {_e}\n\n")
                 traceback.print_exc(file=_ef)

@@ -1,9 +1,12 @@
 #include "vk_rt_pipeline.h"
+#include "vk_raygen_cache.h"
+#include <chrono>
 #include "vk_context.h"
 #include <algorithm>
 #include "vk_accel_structure.h"
 #include "vk_interop.h"
 #include "vk_texture_manager.h"
+#include "light_tree.h"
 #include "../../include/ignis_log.h"
 #include "../../include/ignis_config.h"
 #include <fstream>
@@ -490,7 +493,10 @@ void RTPipeline::Shutdown() {
     VkDevice device = context_ ? context_->GetDevice() : VK_NULL_HANDLE;
     if (device == VK_NULL_HANDLE) return;
 
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     vkDeviceWaitIdle(device);
+    const auto idle = Clock::now();
 
     if (sbtBuffer_) { vkDestroyBuffer(device, sbtBuffer_, nullptr); sbtBuffer_ = VK_NULL_HANDLE; }
     if (sbtMemory_) { vkFreeMemory(device, sbtMemory_, nullptr); sbtMemory_ = VK_NULL_HANDLE; }
@@ -500,6 +506,10 @@ void RTPipeline::Shutdown() {
     if (geometryMetadataMemory_) { vkFreeMemory(device, geometryMetadataMemory_, nullptr); geometryMetadataMemory_ = VK_NULL_HANDLE; }
     if (materialBuffer_) { vkDestroyBuffer(device, materialBuffer_, nullptr); materialBuffer_ = VK_NULL_HANDLE; }
     if (materialMemory_) { vkFreeMemory(device, materialMemory_, nullptr); materialMemory_ = VK_NULL_HANDLE; }
+    materialCount_ = 0;
+    if (lightTreeBuffer_) { vkDestroyBuffer(device, lightTreeBuffer_, nullptr); lightTreeBuffer_ = VK_NULL_HANDLE; }
+    if (lightTreeMemory_) { vkFreeMemory(device, lightTreeMemory_, nullptr); lightTreeMemory_ = VK_NULL_HANDLE; }
+    lightTreeNodeCount_ = 0;
     if (pickBuffer_) {
         if (pickMappedPtr_) { vkUnmapMemory(device, pickMemory_); pickMappedPtr_ = nullptr; }
         vkDestroyBuffer(device, pickBuffer_, nullptr); pickBuffer_ = VK_NULL_HANDLE;
@@ -514,13 +524,22 @@ void RTPipeline::Shutdown() {
     if (emissiveTriBuffer_) { vkDestroyBuffer(device, emissiveTriBuffer_, nullptr); emissiveTriBuffer_ = VK_NULL_HANDLE; }
     if (emissiveTriMemory_) { vkFreeMemory(device, emissiveTriMemory_, nullptr); emissiveTriMemory_ = VK_NULL_HANDLE; }
     emissiveTriCount_ = 0;
+    const auto beforePipeline = Clock::now();
     if (pipeline_) { vkDestroyPipeline(device, pipeline_, nullptr); pipeline_ = VK_NULL_HANDLE; }
+    const auto afterPipeline = Clock::now();
     if (pipelineLayout_) { vkDestroyPipelineLayout(device, pipelineLayout_, nullptr); pipelineLayout_ = VK_NULL_HANDLE; }
     if (descriptorPool_) { vkDestroyDescriptorPool(device, descriptorPool_, nullptr); descriptorPool_ = VK_NULL_HANDLE; }
     if (descriptorSetLayout_) { vkDestroyDescriptorSetLayout(device, descriptorSetLayout_, nullptr); descriptorSetLayout_ = VK_NULL_HANDLE; }
 
     // SHARC radiance cache buffers
     DestroySHARCBuffers();
+    for (int i = 0; i < 2; ++i) {
+        if (surfelBuffer_[i]) vkDestroyBuffer(device, surfelBuffer_[i], nullptr);
+        if (surfelMemory_[i]) vkFreeMemory(device, surfelMemory_[i], nullptr);
+        surfelBuffer_[i] = VK_NULL_HANDLE;
+        surfelMemory_[i] = VK_NULL_HANDLE;
+    }
+    surfelCreated_ = false;
 
     // GI Reservoir buffers
     DestroyGIReservoirBuffers();
@@ -564,7 +583,10 @@ void RTPipeline::Shutdown() {
     if (dummyBuffer_) { vkDestroyBuffer(device, dummyBuffer_, nullptr); dummyBuffer_ = VK_NULL_HANDLE; }
     if (dummyBufferMemory_) { vkFreeMemory(device, dummyBufferMemory_, nullptr); dummyBufferMemory_ = VK_NULL_HANDLE; }
 
-    Log(L"[VK RTPipeline] Shutdown\n");
+    using Millis = std::chrono::duration<double, std::milli>;
+    Log(L"[VK RTPipeline] Shutdown %.1f ms (idle %.1f ms, destroy pipeline %.1f ms)\n",
+        Millis(Clock::now() - start).count(), Millis(idle - start).count(),
+        Millis(afterPipeline - beforePipeline).count());
 }
 
 bool RTPipeline::CreateGBufferImage(GBufferImage& gb, VkFormat format, uint32_t width, uint32_t height, const char* name) {
@@ -1262,8 +1284,14 @@ bool RTPipeline::CreatePipeline() {
     pipelineInfo.maxPipelineRayRecursionDepth = 1;
     pipelineInfo.layout = pipelineLayout_;
 
+    RaygenCache cache(context_->GetDevice(), context_->GetPhysicalDevice());
+    const auto start = std::chrono::steady_clock::now();
     VkResult result = vkCreateRayTracingPipelinesKHR_(context_->GetDevice(),
-        VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_);
+        VK_NULL_HANDLE, cache.Get(), 1, &pipelineInfo, nullptr, &pipeline_);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    Log(L"[VK RTPipeline] Raygen pipeline creation %.1f ms\n",
+        std::chrono::duration<double, std::milli>(elapsed).count());
+    if (result == VK_SUCCESS) cache.Save();
 
     vkDestroyShaderModule(context_->GetDevice(), raygenModule, nullptr);
 
@@ -2001,11 +2029,24 @@ void RTPipeline::UpdateNrcConstants(const void* constants, size_t size) {
 }
 #endif
 
+// Slider drags usually change values, not the number of items. These buffers
+// are host coherent and the render fence has signaled before scene updates.
+static bool RewriteBuffer(VkDevice device, VkDeviceMemory memory,
+                          const void* data, VkDeviceSize bytes) {
+    void* mapped = nullptr;
+    if (vkMapMemory(device, memory, 0, bytes, 0, &mapped) != VK_SUCCESS) return false;
+    memcpy(mapped, data, bytes);
+    vkUnmapMemory(device, memory);
+    return true;
+}
+
 void RTPipeline::UpdateMaterialBuffer(const GPUMaterial* materials, uint32_t count) {
     if (!materials || count == 0) return;
 
     VkDevice device = context_->GetDevice();
     VkDeviceSize bufSize = count * sizeof(GPUMaterial);
+    if (materialMemory_ && count == materialCount_ &&
+        RewriteBuffer(device, materialMemory_, materials, bufSize)) return;
     static bool loggedOnce = false;
     if (!loggedOnce) {
         Log(L"[VK RTPipeline] sizeof(GPUMaterial) = %zu, count=%u, bufSize=%llu\n",
@@ -2038,6 +2079,7 @@ void RTPipeline::UpdateMaterialBuffer(const GPUMaterial* materials, uint32_t cou
     vkMapMemory(device, materialMemory_, 0, bufSize, 0, &mapped);
     memcpy(mapped, materials, bufSize);
     vkUnmapMemory(device, materialMemory_);
+    materialCount_ = count;
 
     // Update descriptor binding 4
     VkDescriptorBufferInfo matInfo{};
@@ -2119,12 +2161,10 @@ void RTPipeline::UpdateLightTreeBuffer(const void* nodes, uint32_t nodeCount) {
     }
 
     VkDevice device = context_->GetDevice();
-    VkDeviceSize bufSize = nodeCount * 32;  // 32 bytes per LightTreeNode (8 floats)
-
-    // Wait, LightTreeNode is 32 bytes but has 12 fields not 8. Let me check:
-    // bboxMin[3] + energy + bboxMax[3] + childOrFirst + coneAxis[3] + countAndFlags = 12 floats = 48 bytes
-    // Actually sizeof(LightTreeNode) may have padding. Use actual sizeof.
-    bufSize = nodeCount * sizeof(float) * 12;  // 12 floats per node = 48 bytes
+    static_assert(sizeof(LightTreeNode) == 48, "Light tree shader layout mismatch");
+    VkDeviceSize bufSize = nodeCount * sizeof(LightTreeNode);
+    if (lightTreeMemory_ && nodeCount == lightTreeNodeCount_ &&
+        RewriteBuffer(device, lightTreeMemory_, nodes, bufSize)) return;
 
     if (lightTreeBuffer_) { vkDestroyBuffer(device, lightTreeBuffer_, nullptr); }
     if (lightTreeMemory_) { vkFreeMemory(device, lightTreeMemory_, nullptr); }

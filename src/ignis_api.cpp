@@ -175,16 +175,17 @@ IGNIS_API void ignis_set_log_path(const char* path) {
         Log(L"[Ignis] Log path set: %S\n", path);
 }
 
+// The viewport supplies the display extent. Do not supersample small windows
+// to 1920 pixels or allocate an unbounded portrait buffer for a narrow panel.
+static bool AlignViewport(uint32_t& width, uint32_t& height) {
+    if (!width || !height || width > 16384 || height > 16384) return false;
+    width = (width + 1u) & ~1u;
+    height = (height + 1u) & ~1u;
+    return true;
+}
+
 IGNIS_API bool ignis_create(uint32_t width, uint32_t height) {
-    // Enforce minimum 1920px horizontal resolution — preserve aspect ratio
-    const uint32_t MIN_WIDTH = 1920;
-    if (width < MIN_WIDTH) {
-        float aspect = (float)height / (float)width;
-        width = MIN_WIDTH;
-        height = (uint32_t)(MIN_WIDTH * aspect);
-        // Align to 2 pixels (DLSS requirement)
-        height = (height + 1) & ~1;
-    }
+    if (!AlignViewport(width, height)) return false;
     Log(L"[Ignis] ignis_create(%u, %u) called\n", width, height);
     if (g_renderer) {
         Log(L"[Ignis] WARNING: Renderer already created\n");
@@ -214,13 +215,7 @@ IGNIS_API bool ignis_create(uint32_t width, uint32_t height) {
 }
 
 IGNIS_API const char* ignis_create_step(uint32_t width, uint32_t height) {
-    const uint32_t MIN_WIDTH = 1920;
-    if (width < MIN_WIDTH) {
-        float aspect = (float)height / (float)width;
-        width = MIN_WIDTH;
-        height = (uint32_t)(MIN_WIDTH * aspect);
-        height = (height + 1) & ~1;
-    }
+    if (!AlignViewport(width, height)) return nullptr;
 
     if (!g_renderer) {
         g_hiddenWindow = CreateHiddenWindow();

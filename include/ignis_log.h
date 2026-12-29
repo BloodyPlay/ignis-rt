@@ -4,6 +4,7 @@
 
 // Set custom log file path (call before any Log). Pass nullptr/empty to use default.
 void SetLogPath(const char* path);
+const wchar_t* GetLogPath();
 
 // Log function — writes to ignis-rt.log and OutputDebugStringW
 void Log(const wchar_t* fmt, ...);

@@ -1,14 +1,14 @@
 schema_version = "1.0.0"
 
 id = "ignis_rt"
-version = "0.0.1"
-name = "Ignis RT"
-tagline = "Real-time Vulkan path tracing render engine"
-maintainer = "kalexis1994"
+version = "0.2.2"
+name = "Ignis RT Real-Time"
+tagline = "Interactive RTX path tracing in the Blender viewport"
+maintainer = "BloodyPlay"
 type = "add-on"
 license = ["SPDX:GPL-3.0-or-later"]
 
-website = "https://github.com/kalexis1994/ignis-rt"
+website = "https://github.com/BloodyPlay/ignis-rt/tree/realtime-viewport"
 
 blender_version_min = "5.0.0"
 

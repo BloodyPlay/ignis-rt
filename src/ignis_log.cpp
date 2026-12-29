@@ -9,6 +9,10 @@
 static FILE* g_logFile = nullptr;
 static wchar_t g_logPath[MAX_PATH] = {0};
 
+const wchar_t* GetLogPath() {
+    return g_logPath;
+}
+
 void SetLogPath(const char* path) {
     if (g_logFile) {
         fclose(g_logFile);
