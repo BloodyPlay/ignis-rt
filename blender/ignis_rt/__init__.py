@@ -116,6 +116,26 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
     # (Sky & Lighting removed — sun/ambient/sky now come from Blender World settings)
 
     # -- Quality --
+    surface_gi: BoolProperty(
+        name="Dynamic Global Illumination", default=True,
+        description="Reuse indirect light on world-space surfaces, including those seen through reflections",
+        update=_tag_redraw,
+    )
+    surface_gi_size: FloatProperty(
+        name="Surface Cell Size", default=0.12, min=0.01, max=2.0, precision=3,
+        subtype='DISTANCE', description="Smaller cells preserve more detail in small interiors",
+        update=_tag_redraw,
+    )
+    surface_gi_history: IntProperty(
+        name="History Frames", default=8, min=1, max=32,
+        description="Maximum smoothing window for indirect illumination. Shorten for animation",
+        update=_tag_redraw,
+    )
+    indirect_only: BoolProperty(
+        name="Indirect Only", default=False,
+        description="Isolate bounced light and reflections in Final view with DLSS active",
+        update=_tag_redraw,
+    )
     interactive: BoolProperty(
         name="Interactive Sampling", default=True,
         description="Use one sample and two bounces during navigation, editing and playback",
@@ -383,6 +403,39 @@ class IGNIS_PT_sampling(bpy.types.Panel):
         layout.prop(props, "samples_per_pixel")
 
 
+class IGNIS_PT_gi(bpy.types.Panel):
+    bl_label = "Global Illumination"
+    bl_idname = "IGNIS_PT_gi"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "render"
+    COMPAT_ENGINES = {'IGNIS_RT'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        props = context.scene.ignis_rt
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(props, "surface_gi")
+        controls = layout.column()
+        controls.enabled = props.surface_gi and props.debug_view == '0'
+        controls.prop(props, "surface_gi_size")
+        controls.prop(props, "surface_gi_history")
+        view = layout.row()
+        view.enabled = props.debug_view == '0'
+        view.prop(props, "indirect_only")
+        if props.debug_view != '0':
+            layout.label(text="Switch View Mode to Final for GI", icon='INFO')
+        elif props.surface_gi and engine._ignis_initialized and not engine._load_stage:
+            from . import dll_wrapper
+            if not dll_wrapper.get_int("surface_gi_active"):
+                layout.label(text="Using traced rays only", icon='INFO')
+
+
 class IGNIS_PT_dlss(bpy.types.Panel):
     bl_label = "DLSS"
     bl_idname = "IGNIS_PT_dlss"
@@ -549,6 +602,7 @@ def register():
     bpy.utils.register_class(IGNIS_OT_reload_scene)
     bpy.utils.register_class(IGNIS_OT_reload_shaders)
     bpy.utils.register_class(IGNIS_PT_sampling)
+    bpy.utils.register_class(IGNIS_PT_gi)
     bpy.utils.register_class(IGNIS_PT_dlss)
     bpy.utils.register_class(IGNIS_PT_color)
     bpy.utils.register_class(IGNIS_PT_performance)
@@ -584,7 +638,7 @@ def register():
     # Clean up: remove IGNIS_RT from render-context panels that aren't ours,
     # EXCEPT Blender's Color Management panel (we read exposure/tonemap from it)
     _own_panels = {
-        'IGNIS_PT_sampling', 'IGNIS_PT_dlss', 'IGNIS_PT_color',
+        'IGNIS_PT_sampling', 'IGNIS_PT_gi', 'IGNIS_PT_dlss', 'IGNIS_PT_color',
         'IGNIS_PT_performance', 'IGNIS_PT_advanced',
     }
     for panel in bpy.types.Panel.__subclasses__():
@@ -616,6 +670,7 @@ def unregister():
     bpy.utils.unregister_class(IGNIS_PT_performance)
     bpy.utils.unregister_class(IGNIS_PT_color)
     bpy.utils.unregister_class(IGNIS_PT_dlss)
+    bpy.utils.unregister_class(IGNIS_PT_gi)
     bpy.utils.unregister_class(IGNIS_PT_sampling)
     bpy.utils.unregister_class(IGNIS_OT_reload_shaders)
     bpy.utils.unregister_class(IGNIS_OT_reload_scene)

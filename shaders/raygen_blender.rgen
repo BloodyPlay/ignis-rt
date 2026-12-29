@@ -40,7 +40,7 @@ layout(binding = 2, set = 0) uniform CameraProperties {
     uint lightCount;
     uint lightPad0, lightPad1, lightPad2;
     vec4 lights[128]; // 32 lights × 4 vec4s: [pos.xyz+range, col.rgb+intensity, dir.xyz+sizeX, tan.xyz+sizeY]
-    // SHARC radiance cache (buffer device addresses + grid config)
+    // Legacy SHARC layout. Viewport reuses scale, display flag and capacity.
     uint64_t sharcHashEntriesAddr;
     uint64_t sharcAccumulationAddr;
     uint64_t sharcResolvedAddr;
@@ -148,19 +148,7 @@ layout(binding = 22, set = 0, r32f) uniform image2D dlssDepthImg;
 // Cloud shadow (declared for layout compatibility)
 layout(binding = 23, set = 0) uniform sampler2D cloudShadowMap;
 
-// SHARC radiance cache — 2 SSBOs (hash entries + combined accum/resolved)
-// Based on NVIDIA SHARC algorithm (https://github.com/NVIDIA-RTX/SHARC)
-// Binding 20: hash entries (uint64 per slot)
-// Binding 21: combined buffer — first half = accumulation (uint×4 per slot),
-//             second half = resolved (uint×4 per slot). Offset = capacity×4.
-layout(binding = 20, set = 0, std430) buffer SHARCHashEntries { uint64_t keys[]; } _sharcHashEntries;
-layout(binding = 21, set = 0, std430) buffer SHARCData        { uint data[];     } _sharcAccum;
-
-// Resolved data accessed via offset into the same buffer
-#define _sharcResolved _sharcAccum  // resolved region starts at capacity*4
-
-#include "include/sharc_setup.glsl"
-// surfel_gi.glsl included AFTER buffer declarations (needs _surfelHashEntries, _surfelData)
+// Bindings 20 and 21 reserved for legacy pipelines.
 
 // GI Reservoir buffers for ReSTIR temporal reuse (3 vec4s per pixel)
 layout(binding = 24, set = 0, std430) buffer GIReservoirCurrBuf { vec4 data[]; } giReservoirCurr;
@@ -172,7 +160,7 @@ layout(binding = 26, set = 0, std430) buffer EmissiveTriBuf {
     vec4 data[];  // 4 vec4s per triangle
 } emissiveTris;
 
-// Surfel GI cache (experimental)
+// Surface GI cache (atomic accumulation and resolved history)
 layout(binding = 32, set = 0, std430) buffer SurfelHashBuf {
     uint64_t keys[];
 } _surfelHashEntries;
@@ -1203,23 +1191,15 @@ void main() {
     float reservoirRng = rand01();
     bool giReservoirEnabled = false;  // disable buffer access
 
-    // SHARC radiance cache
-    SharcGridParams sharcGrid;
-    sharcGrid.cameraPosition = vec3(cam.viewInverse[3][0], cam.viewInverse[3][1], cam.viewInverse[3][2]);
-    sharcGrid.sceneScale = cam.sharcSceneScale;
-    SharcState sharcState;
-    SharcInit(sharcState);
-    bool sharcUpdatePixel = isSharcUpdatePixel(pixel, frameIndex);
-    bool sharcEnabled = (cam.sharcCapacity > 0u);
-    uint sharcCapacity = cam.sharcCapacity;
-    vec3 prevBounceNormal = vec3(0, 1, 0);
-
-    // Surfel GI cache (disabled until surfel quality justifies the cost)
-    bool surfelEnabled = false;
-    uint surfelCapacity = 1u << 20u;    // 1M entries
-    SurfelGridParams surfelGrid;
-    surfelGrid.cameraPosition = sharcGrid.cameraPosition;
-    surfelGrid.sceneScale = cam.sharcSceneScale * SURFEL_GRID_SCALE_MULT;
+    // Keep the first diffuse ray and every reflection as real visibility rays.
+    // Two records let an off-screen secondary surface seed the same cache.
+    uint giCapacity = cam.sharcPad;
+    bool surfaceGI = giCapacity != 0u && maxBounces >= 2 && debugViewEarly == 0u;
+    bool indirectOnly = cam.sharcRadianceScale == 1.0 && debugViewEarly == 0u;
+    GIRecord primaryGI = GIRecord(GI_INVALID, vec3(0), vec3(0));
+    GIRecord secondaryGI = primaryGI;
+    uint giSeed = uint(pixelLinearIdx) ^ (frameIndex * 0x9e3779b9u) ^ (uint(sampleIdx) * 0x85ebca6bu);
+    int traceLimit = maxBounces;
 
     // Pre-compute sun direction and tangent frame (invariant across bounces)
     vec3 sunDir = normalize(cam.sunLight.xyz);
@@ -1230,38 +1210,8 @@ void main() {
         : normalize(cross(sunDir, vec3(1, 0, 0)));
     vec3 sunBitangent = cross(sunDir, sunTangent);
 
-    for (int bounce = 0; bounce < maxBounces; bounce++) {
+    for (int bounce = 0; bounce < traceLimit; bounce++) {
         shaderCost += 4u;  // each bounce = base cost of BVH traversal + shading
-
-        // ── Surfel GI query (bounce 1+): surface-based irradiance cache ──
-        if (surfelEnabled && bounce >= 1) {
-            vec3 surfelIrradiance;
-            if (surfelGetCachedIrradiance(rayOrigin, prevBounceNormal,
-                                          surfelGrid, sharcCapacity, surfelIrradiance)) {
-                surfelIrradiance *= giIntensity;
-                if (isDiffusePath) {
-                    diffuseRadiance += surfelIrradiance * throughput;
-                } else {
-                    specularRadiance += surfelIrradiance * throughput;
-                }
-                break;
-            }
-        }
-
-        // ── SHARC cache query (bounce 1+): fallback if surfel miss ──
-        if (sharcEnabled && bounce >= 1) {
-            vec3 cachedRadiance;
-            if (SharcGetCachedRadiance(sharcGrid, rayOrigin, prevBounceNormal,
-                                       sharcCapacity, cachedRadiance)) {
-                cachedRadiance *= giIntensity;
-                if (isDiffusePath) {
-                    diffuseRadiance += cachedRadiance * throughput;
-                } else {
-                    specularRadiance += cachedRadiance * throughput;
-                }
-                break;
-            }
-        }
 
         // Scene AABB early-out: if ray can't intersect scene bounds, skip
         // expensive TLAS traversal and go directly to sky evaluation.
@@ -1331,11 +1281,8 @@ void main() {
 
             if (skipTrace || rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
                 vec3 skyColor = evaluateSky(rayDir);
-                if (sharcEnabled && sharcUpdatePixel) {
-                    SharcUpdateMiss(sharcGrid, sharcState, skyColor, sharcCapacity);
-                }
                 if (bounce == 0) {
-                    totalRadiance += skyColor * throughput;
+                    if (!indirectOnly) totalRadiance += skyColor * throughput;
                 } else {
                     if (isDiffusePath) {
                         diffuseRadiance += skyColor * throughput * giIntensity;
@@ -2351,12 +2298,6 @@ void main() {
             primaryUV = hitUV;
             primaryBaseColor = pbrHit.baseColor;
 
-            // Insert surfel at primary hit position
-            if (surfelEnabled && !primaryThroughSpecularFast) {
-                uint64_t surfelKey = surfelHashKey(pbrHit.worldPos, N, surfelGrid);
-                surfelInsert(surfelKey, surfelCapacity);
-            }
-
             // View-space Z (negative in RH convention)
             vec4 viewPos = cam.view * vec4(pbrHit.worldPos, 1.0);
             primaryViewZ = viewPos.z;
@@ -2421,7 +2362,7 @@ void main() {
         // bool skipSunNEE = (bounce >= 2 && maxThroughput < 0.01);
         // bool skipLocalNEE = false;  // NEE on all bounces (Cycles behavior)
         bool skipSunNEE = (bounce >= 2 && maxThroughput < 0.01) || hairFastSecondary;
-        bool skipLocalNEE = hairFastSecondary || (bounce >= 3);
+        bool skipLocalNEE = hairFastSecondary || (bounce >= 3 && maxThroughput < 0.01);
 
         // Glass/transmission surfaces don't scatter light — skip NEE entirely.
         // Light reaches through glass via refraction paths, not direct illumination.
@@ -2447,15 +2388,13 @@ void main() {
             neeEnd = randIdx + 1u;
             neeScale = float(cam.lightCount);
         } else if (cam.lightCount > 4u && !skipLocalNEE) {
-            // Bounce 0-1: sample 4 random lights per pixel (stochastic, denoiser-friendly)
+            // Wrap the window around the list. Truncating it at the end
+            // oversamples the last lamps and darkens the first ones.
             uint randIdx = min(uint(rand01() * float(cam.lightCount)), cam.lightCount - 1u);
             neeStart = randIdx;
-            neeEnd = min(randIdx + 4u, cam.lightCount);
-            neeScale = float(cam.lightCount) / float(min(4u, cam.lightCount - randIdx));
+            neeEnd = randIdx + 4u;
+            neeScale = float(cam.lightCount) * 0.25;
         }
-
-        // Snapshot radiance BEFORE NEE (for SHARC: compute local contribution)
-        vec3 preBounceRadiance = diffuseRadiance + specularRadiance;
 
         // ---- NEE: Direct sun light ----
         // sunDir, sunIntensity, sunColor precomputed above bounce loop
@@ -2954,7 +2893,8 @@ void main() {
 
         // ---- NEE: Point/spot/area lights (fallback for bounce 1+ or when ReSTIR skipped) ----
         if (!skipLocalNEE && !restirDone)
-        for (uint li = neeStart; li < neeEnd; li++) {
+        for (uint lightSample = neeStart; lightSample < neeEnd; lightSample++) {
+            uint li = lightSample < cam.lightCount ? lightSample : lightSample - cam.lightCount;
             vec4 lightPosRange = cam.lights[li * 4u];
             vec4 lightColInt   = cam.lights[li * 4u + 1u];
             vec4 lightDirSizeX = cam.lights[li * 4u + 2u];
@@ -3324,95 +3264,56 @@ void main() {
             }
         }
 
-        // ── SHARC update + Path Guiding recording ──
-        if (sharcEnabled && sharcUpdatePixel && !primaryThroughSpecularFast) {
-            vec3 directLighting = (diffuseRadiance + specularRadiance) - preBounceRadiance;
-            if (any(isnan(directLighting)) || any(isinf(directLighting)))
-                directLighting = vec3(0.0);
-            directLighting = max(directLighting, vec3(0.0));
-
-            // Record radiance direction into guide bins
-            float lum = dot(directLighting, vec3(0.2126, 0.7152, 0.0722));
-            if (lum > 0.001) {
-                uint64_t guideKey = sharcHashKey(pbrHit.worldPos, N, sharcGrid);
-                uint guideSlot = sharcInsert(guideKey, sharcCapacity);
-                if (guideSlot != 0xFFFFFFFFu) {
-                    // Record which direction the light came FROM (negative ray dir)
-                    guideAccumulate(guideSlot, -rayDir, lum, sharcCapacity);
-                }
-            }
-
-            bool continueTracing = SharcUpdateHit(sharcGrid, sharcState,
-                pbrHit.worldPos, N, directLighting, rand01(), sharcCapacity);
-            if (!continueTracing) break;
-
-            SharcSetThroughput(sharcState, throughput);
+        // Show only light that has taken a secondary path. This includes
+        // reflected objects and preserves DLSS depth, motion and normals.
+        if (indirectOnly && bounce == 0) {
+            diffuseRadiance = vec3(0);
+            specularRadiance = vec3(0);
+            directSunDiffuse = vec3(0);
+            ambientDiffuse = vec3(0);
         }
 
-        // ---- Surfel update: trace 4 hemisphere rays for indirect irradiance ----
-        if (surfelEnabled && bounce == 0 && !primaryThroughSpecularFast && surfelIsUpdatePixel(pixel, frameIndex)) {
-            uint64_t sKey = surfelHashKey(pbrHit.worldPos, N, surfelGrid);
-            uint sSlot = surfelFind(sKey, surfelCapacity);
-            if (sSlot != 0xFFFFFFFFu) {
-                vec3 surfelRadiance = vec3(0.0);
-                vec3 surfelOrigin = pbrHit.worldPos + N * 0.002;
+        // A polished metal seen in another reflection needs its own real ray.
+        // Give that case one extra segment without recursing through mirrors.
+        if (surfaceGI && maxBounces == 2 && bounce == 1 && !isDiffusePath &&
+            pbrHit.metallic >= 0.98 && pbrHit.roughness < 0.35 && !isHairSurface)
+            traceLimit = 3;
 
-                for (int sr = 0; sr < 4; sr++) {
-                    vec3 sDir = sampleCosineHemisphere(rand2(), N);
-
-                    rayQueryEXT srq;
-                    rayQueryInitializeEXT(srq, topLevelAS, gl_RayFlagsOpaqueEXT,
-                                          0xFF, surfelOrigin, MIN_HIT_DIST, sDir, 10000.0);
-                    while (rayQueryProceedEXT(srq)) {}
-
-                    if (rayQueryGetIntersectionTypeEXT(srq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-                        // Sky contribution
-                        surfelRadiance += evaluateSky(sDir);
-                    } else {
-                        // Hit surface — compute direct lighting at hit point
-                        uint sCI = rayQueryGetIntersectionInstanceCustomIndexEXT(srq, true);
-                        int sPrimId = rayQueryGetIntersectionPrimitiveIndexEXT(srq, true);
-                        GeometryMetadata sGeo = geometryMetadata.geometries[sCI];
-
-                        // Material albedo (from legacy struct, no VM)
-                        uint sMatIdx = 0u;
-                        if (sGeo.primMaterialBufferAddress != 0u) {
-                            PrimMaterials sPM = PrimMaterials(sGeo.primMaterialBufferAddress);
-                            sMatIdx = sPM.m[sPrimId];
-                        }
-                        Material sMat = materialBuffer.materials[sMatIdx];
-                        vec3 albedo = vec3(sMat.ksAmbient, sMat.ksDiffuse, sMat.ksSpecular);
-
-                        // Geometric normal at hit
-                        Indices sIdx = Indices(sGeo.indexBufferAddress);
-                        Vertices sVerts = Vertices(sGeo.vertexBufferAddress);
-                        uint si0 = sIdx.i[sPrimId * 3 + 0];
-                        uint si1 = sIdx.i[sPrimId * 3 + 1];
-                        uint si2 = sIdx.i[sPrimId * 3 + 2];
-                        vec3 sv0 = vec3(sVerts.v[si0*3], sVerts.v[si0*3+1], sVerts.v[si0*3+2]);
-                        vec3 sv1 = vec3(sVerts.v[si1*3], sVerts.v[si1*3+1], sVerts.v[si1*3+2]);
-                        vec3 sv2 = vec3(sVerts.v[si2*3], sVerts.v[si2*3+1], sVerts.v[si2*3+2]);
-                        mat4x3 sOTW = rayQueryGetIntersectionObjectToWorldEXT(srq, true);
-                        vec3 sN = normalize(cross(
-                            (sOTW * vec4(sv1, 1.0)) - (sOTW * vec4(sv0, 1.0)),
-                            (sOTW * vec4(sv2, 1.0)) - (sOTW * vec4(sv0, 1.0))));
-
-                        // Sun direct (unshadowed for speed)
-                        vec3 sunDir = normalize(cam.sunLight.xyz);
-                        float sNdotL = max(dot(sN, sunDir), 0.0);
-                        surfelRadiance += albedo * sNdotL * cam.sunLight.w * cam.skyLight.rgb * INV_PI;
-
-                        // Ambient hemisphere: use sky environment (includes HDRI when active)
-                        surfelRadiance += albedo * evaluateSky(sN) * 0.25 * INV_PI;
-
-                        // Emission
-                        surfelRadiance += vec3(sMat.emissiveR, sMat.emissiveG, sMat.emissiveB) * sMat.fresnelMaxLevel;
-                    }
-                }
-                surfelAccumulate(sSlot, surfelRadiance * 0.25, surfelCapacity);
+        // At the last real hit, direct and emissive light have already been
+        // evaluated. Only extend the missing diffuse tail. Do not feed a
+        // cached value back to its own record or replace mirror visibility.
+        if (surfaceGI && bounce >= maxBounces - 1 && !isHairSurface &&
+            pbrHit.transmission < 0.01 && pbrHit.metallic < 0.98) {
+            uint seed = giMix(giSeed ^ (uint(bounce) * 0xc2b2ae35u));
+            uint slot = giAcquire(giKey(pbrHit.worldPos, N, uint(instanceId), matIdx, seed), giCapacity);
+            vec4 field = giRead(slot, giCapacity);
+            float etaTerm = (pbrHit.ior - 1.0) / max(pbrHit.ior + 1.0, 0.001);
+            vec3 f0 = mix(vec3(etaTerm * etaTerm * 2.0 * pbrHit.specularLevel),
+                          pbrHit.baseColor, pbrHit.metallic);
+            vec3 diffuse = clamp(pbrHit.baseColor, vec3(0), vec3(0.98)) *
+                           (1.0 - pbrHit.metallic) * (1.0 - pbrHit.transmission) *
+                           (vec3(1) - clamp(f0, vec3(0), vec3(1)));
+            vec3 gain = throughput * diffuse;
+            bool seedCell = bounce == 1 && maxBounces == 2 &&
+                            (field.w < 0.25 || (seed & 7u) == 0u);
+            if (seedCell && max(gain.r, max(gain.g, gain.b)) > 0.005) {
+                // On a miss or staggered refresh trace one more cosine ray
+                // through the normal material, shadow, sky and local-light path.
+                vec3 before = isDiffusePath ? diffuseRadiance : specularRadiance;
+                secondaryGI = GIRecord(slot, before, gain);
+                throughput = gain;
+                rayOrigin = pbrHit.worldPos + N * 0.002;
+                rayDir = sampleCosineHemisphere(rand2(), N);
+                traceLimit = 3;
+                continue;
             }
+            if (slot != primaryGI.slot && slot != secondaryGI.slot && field.w > 0.0) {
+                vec3 tail = field.rgb * gain * min(1.0, field.w * 4.0);
+                if (isDiffusePath) diffuseRadiance += tail;
+                else specularRadiance += tail;
+            }
+            break;
         }
-
 
         // ---- NIRC: early path termination using neural cache prediction ----
         // Only at bounce 3+ (let bounce 0-2 trace normally for quality)
@@ -3595,7 +3496,6 @@ void main() {
             rayDir = newDir;
 
             rayOrigin = pbrHit.worldPos + bounceN * 0.02;
-            prevBounceNormal = bounceN;
             continue;
         }
 
@@ -3611,38 +3511,23 @@ void main() {
 
         // When diffuse lobe has no energy (metallic or full transmission),
         // force specular to avoid wasting rays on zero-throughput paths.
-        bool chooseDiffuse = (diffuseWeight > 0.001) ? (rand01() > specWeight) : false;
+        // Energy and sampling probability are separate. A 4% Fresnel
+        // reflection sampled 4% of the time used to be attenuated twice.
+        // Spend a few more samples on smooth dielectric reflections.
+        float specProbability = diffuseWeight <= 0.001 ? 1.0 :
+            (specWeight <= 0.0 ? 0.0 : clamp(specWeight, mix(0.20, 0.05, pbrHit.roughness), 0.95));
+        bool chooseDiffuse = rand01() >= specProbability && specProbability < 1.0;
 
         if (chooseDiffuse && pbrHit.metallic < 1.0) {
-            // Diffuse lobe — with path guiding when available
-            vec3 newDir;
-
-            // Try path guiding: sample toward where light was found in previous frames
-            bool useGuide = false;
-            if (sharcEnabled && bounce >= 1) {
-                uint64_t guideKey = sharcHashKey(pbrHit.worldPos, N, sharcGrid);
-                uint guideSlot = sharcFind(guideKey, sharcCapacity);
-                if (guideSlot != 0xFFFFFFFFu) {
-                    float guidePdf;
-                    vec3 guideDir = guideSampleDirection(guideSlot, N, rand01(), rand01(),
-                                                         sharcCapacity, guidePdf);
-                    if (guidePdf > 0.0 && dot(guideDir, N) > 0.0) {
-                        newDir = guideDir;
-                        // MIS: weight the guided sample against cosine hemisphere
-                        float cosinePdf = max(dot(newDir, N), 0.0) * INV_PI;
-                        float misWeight = guideMISWeight(cosinePdf, guidePdf, 0.5);
-                        throughput *= pbrHit.baseColor * diffuseWeight * misWeight * nonGlassCompensation;
-                        useGuide = true;
-                    }
-                }
+            vec3 newDir = sampleCosineHemisphere(rand2(), N);
+            float dielectricF = fresnelSchlick(NdotV, vec3(f0_dielectric * pbrHit.specularLevel * 2.0)).x;
+            throughput *= pbrHit.baseColor * diffuseWeight * nonGlassCompensation *
+                          max(1.0 - dielectricF, 0.0) / (1.0 - specProbability);
+            if (surfaceGI && bounce == 0 && !primaryThroughSpecularFast &&
+                pbrHit.transmission < 0.01 && pbrHit.metallic < 0.98) {
+                uint slot = giAcquire(giKey(pbrHit.worldPos, N, uint(instanceId), matIdx, giSeed), giCapacity);
+                primaryGI = GIRecord(slot, diffuseRadiance, throughput);
             }
-
-            if (!useGuide) {
-                // Standard cosine hemisphere sampling
-                newDir = sampleCosineHemisphere(rand2(), N);
-                throughput *= pbrHit.baseColor * diffuseWeight * nonGlassCompensation;
-            }
-
             rayDir = newDir;
             if (bounce == 0) isDiffusePath = true;
         } else {
@@ -3664,7 +3549,8 @@ void main() {
             vec3 metalFw = fresnelSchlick(VdotH, pbrHit.baseColor) * metalSpecWeight;
             float G2 = SmithG2(NdotL, NdotV, alpha);
             float G1 = SmithG1(NdotV, alpha);
-            throughput *= (dielectricFw + metalFw) * (G2 / max(G1, 0.001)) * nonGlassCompensation;
+            throughput *= (dielectricFw + metalFw) * (G2 / max(G1, 0.001)) *
+                          nonGlassCompensation / max(specProbability, 0.001);
 
             rayDir = newDir;
             if (bounce == 0) { isDiffusePath = false; captureSpecularMV = true; }
@@ -3677,10 +3563,23 @@ void main() {
         // Hair DOTS: larger offset to skip past sibling ribbon of same strand
         float rayOffset = (geo.bitangentBufferAddress != 0u) ? 0.02 : 0.002;
         rayOrigin = pbrHit.worldPos + N * rayOffset;
-        prevBounceNormal = N;  // store for SHARC query on next bounce
 
         // NRC: report BRDF PDF for termination heuristic
         float nrcBrdfPdf = max(dot(rayDir, N), 0.0) * INV_PI;  // cosine-weighted approximation
+    }
+
+    if (surfaceGI) {
+        if (secondaryGI.slot != GI_INVALID && secondaryGI.slot != primaryGI.slot) {
+            giWrite(secondaryGI, isDiffusePath ? diffuseRadiance : specularRadiance);
+        }
+        if (primaryGI.slot != GI_INVALID) {
+            // Train with the unfiltered result. Keep high-frequency near-field
+            // visibility from this frame and reuse only the diffuse component.
+            giWrite(primaryGI, diffuseRadiance);
+            vec4 history = giRead(primaryGI.slot, giCapacity);
+            vec3 filtered = primaryGI.before + primaryGI.gain * history.rgb;
+            diffuseRadiance = mix(diffuseRadiance, filtered, 0.55 * history.w);
+        }
     }
 
     // ---- ReSTIR GI: temporal reuse from previous frame ----

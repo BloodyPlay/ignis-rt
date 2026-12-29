@@ -1701,7 +1701,7 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                     return
             except Exception:
                 _log_exception("material live update")
-        editing |= _sync_lighting(depsgraph)
+        lighting_changed = _sync_lighting(depsgraph)
 
         # ── Deformation + Transform sync globals ──
         global _ignis_deformed_meshes
@@ -1711,6 +1711,7 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
 
         # ── Deformation sync ──
         if _ignis_deformed_meshes and _ignis_blas_handles:
+            editing = True
             from .deformation import sync_mesh
             deformed = _ignis_deformed_meshes
             _ignis_deformed_meshes = set()
@@ -1945,9 +1946,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
         dll_wrapper.set_int("backface_culling", 1 if props.backface_culling else 0)
         dll_wrapper.set_int("restir_di", 1 if props.restir_di else 0)
         dll_wrapper.set_int("debug_view", int(props.debug_view))
+        dll_wrapper.set_int("surface_gi", int(props.surface_gi))
+        dll_wrapper.set_float("surface_gi_size", props.surface_gi_size)
+        dll_wrapper.set_int("indirect_only", int(props.indirect_only))
         # Auto sky colors always on — sun/ambient come from World settings
         dll_wrapper.set_int("auto_sky_colors", 1)
         # Sync World background color (from Surface → Background node)
+        world_rgb = None
         try:
             world = context.scene.world
             if world and world.node_tree:
@@ -1957,6 +1962,7 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                         ws = wnode.inputs.get('Strength')
                         if wc and ws:
                             s = float(ws.default_value)
+                            world_rgb = tuple(float(c) * s for c in wc.default_value[:3])
                             dll_wrapper.set_float("world_bg_r", float(wc.default_value[0]) * s)
                             dll_wrapper.set_float("world_bg_g", float(wc.default_value[1]) * s)
                             dll_wrapper.set_float("world_bg_b", float(wc.default_value[2]) * s)
@@ -2062,8 +2068,13 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
             playing = bool(context.screen and context.screen.is_animation_playing)
             moving, cut = _motion.update(
                 now, cam, context.scene.frame_current_final,
-                navigating or playing, editing, props.settle_delay)
-            if cut:
+                navigating or playing, editing or lighting_changed, props.settle_delay)
+            reset_gi, relight, history = _motion.relight(
+                now, props, world_rgb, lighting_changed, editing, _last_lights, _last_sun)
+            dll_wrapper.set_int("surface_gi_history", history)
+            if props.surface_gi and reset_gi:
+                dll_wrapper.set_int("surface_gi_reset", 1)
+            if cut or relight:
                 dll_wrapper.set_int("reset_history", 1)
                 _ignis_frame_index = 0
             spp, bounces = realtime.sampling(props, moving)

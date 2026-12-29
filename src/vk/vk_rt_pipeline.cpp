@@ -238,49 +238,43 @@ bool RTPipeline::CreateSurfelBuffers() {
         SURFEL_CAPACITY * 32,  // combined accum+resolved (8 uints per entry)
     };
 
-    auto vkGetBufferDeviceAddressKHR_ = (PFN_vkGetBufferDeviceAddressKHR)
-        vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR");
-
     for (int i = 0; i < 2; i++) {
         VkBufferCreateInfo bufInfo{};
         bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufInfo.size = sizes[i];
-        bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         if (vkCreateBuffer(device, &bufInfo, nullptr, &surfelBuffer_[i]) != VK_SUCCESS) {
             Log(L"[VK RTPipeline] ERROR: Failed to create surfel buffer %d\n", i);
+            surfelBuffer_[i] = VK_NULL_HANDLE;
+            DestroySurfelBuffers();
             return false;
         }
 
         VkMemoryRequirements memReqs;
         vkGetBufferMemoryRequirements(device, surfelBuffer_[i], &memReqs);
 
-        VkMemoryAllocateFlagsInfo allocFlags{};
-        allocFlags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-        allocFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-
         VkMemoryAllocateInfo allocInfo{};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocInfo.pNext = &allocFlags;
         allocInfo.allocationSize = memReqs.size;
         allocInfo.memoryTypeIndex = context_->FindMemoryType(memReqs.memoryTypeBits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        if (vkAllocateMemory(device, &allocInfo, nullptr, &surfelMemory_[i]) != VK_SUCCESS) {
+        if (!(memReqs.memoryTypeBits & (1u << allocInfo.memoryTypeIndex)) ||
+            vkAllocateMemory(device, &allocInfo, nullptr, &surfelMemory_[i]) != VK_SUCCESS) {
             Log(L"[VK RTPipeline] ERROR: Failed to allocate surfel memory %d\n", i);
+            surfelMemory_[i] = VK_NULL_HANDLE;
+            DestroySurfelBuffers();
             return false;
         }
-        vkBindBufferMemory(device, surfelBuffer_[i], surfelMemory_[i], 0);
-
-        // Zero-fill
-        VkCommandBuffer cmd = context_->BeginSingleTimeCommands();
-        vkCmdFillBuffer(cmd, surfelBuffer_[i], 0, sizes[i], 0);
-        context_->EndSingleTimeCommands(cmd);
+        if (vkBindBufferMemory(device, surfelBuffer_[i], surfelMemory_[i], 0) != VK_SUCCESS) {
+            DestroySurfelBuffers();
+            return false;
+        }
     }
 
+    // Both buffers are cleared together in the first renderer command buffer.
     surfelCreated_ = true;
 
     // Update descriptor set bindings 32-33
@@ -303,6 +297,17 @@ bool RTPipeline::CreateSurfelBuffers() {
     Log(L"[VK RTPipeline] Surfel GI buffers created: %u MiB (%u entries)\n",
         (uint32_t)totalMB, SURFEL_CAPACITY);
     return true;
+}
+
+void RTPipeline::DestroySurfelBuffers() {
+    VkDevice device = context_->GetDevice();
+    for (int i = 0; i < 2; ++i) {
+        if (surfelBuffer_[i]) vkDestroyBuffer(device, surfelBuffer_[i], nullptr);
+        if (surfelMemory_[i]) vkFreeMemory(device, surfelMemory_[i], nullptr);
+        surfelBuffer_[i] = VK_NULL_HANDLE;
+        surfelMemory_[i] = VK_NULL_HANDLE;
+    }
+    surfelCreated_ = false;
 }
 
 bool RTPipeline::CreateGIReservoirBuffers(uint32_t width, uint32_t height) {
@@ -533,13 +538,7 @@ void RTPipeline::Shutdown() {
 
     // SHARC radiance cache buffers
     DestroySHARCBuffers();
-    for (int i = 0; i < 2; ++i) {
-        if (surfelBuffer_[i]) vkDestroyBuffer(device, surfelBuffer_[i], nullptr);
-        if (surfelMemory_[i]) vkFreeMemory(device, surfelMemory_[i], nullptr);
-        surfelBuffer_[i] = VK_NULL_HANDLE;
-        surfelMemory_[i] = VK_NULL_HANDLE;
-    }
-    surfelCreated_ = false;
+    DestroySurfelBuffers();
 
     // GI Reservoir buffers
     DestroyGIReservoirBuffers();
@@ -670,6 +669,8 @@ bool RTPipeline::CreateGBuffers(uint32_t width, uint32_t height) {
 
     // Destroy old if resizing
     if (gbuffersCreated_) {
+        DestroyShadowAccumBuffers();
+        DestroyGIReservoirBuffers();
         DestroyGBufferImage(normalRoughnessGBuffer_);
         DestroyGBufferImage(viewDepthGBuffer_);
         DestroyGBufferImage(motionVectorsGBuffer_);
@@ -708,11 +709,8 @@ bool RTPipeline::CreateGBuffers(uint32_t width, uint32_t height) {
     // Create shadow temporal accumulation buffers (same resolution)
     CreateShadowAccumBuffers(width, height);
 
-    // Create SHARC radiance cache buffers (resolution-independent)
-    CreateSHARCBuffers();
-
-    // Create Surfel GI cache buffers (experimental)
-    CreateSurfelBuffers();
+    // World-space cache buffers survive resolution changes. Renderer creates
+    // them only when its resolve pipeline is ready. SHARC stays disabled.
 
     // Create GI reservoir buffers for ReSTIR (resolution-dependent)
     CreateGIReservoirBuffers(width, height);

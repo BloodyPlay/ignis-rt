@@ -767,6 +767,7 @@ bool Renderer::UploadBLASPrimitiveYBounds(int blasIndex, const float* yBounds, u
 }
 
 void Renderer::ClearGeometry() {
+    g_config.surfaceGIReset = true;
     if (context_) vkDeviceWaitIdle(context_->GetDevice());
     if (accelBuilder_) accelBuilder_->ClearBLAS();
     rtReady_ = false;
@@ -1294,6 +1295,11 @@ bool Renderer::ReadPickResult(uint32_t& outCustomIndex, uint32_t& outPrimitiveId
     return true;
 }
 
+bool Renderer::IsSurfaceGIActive() const {
+    return g_config.surfaceGI && g_config.maxBounces >= 2 && surfelResolveReady_ && rtPipeline_ &&
+           rtPipeline_->HasSurfelBuffers() && !wavefrontPipeline_ && g_config.debugView == 0;
+}
+
 void Renderer::RenderFrameRT() {
     if (!rtReady_ || !rtPipeline_ || !interop_) {
         Log(L"[VK Renderer] RenderFrameRT SKIPPED: rtReady=%d rtPipeline=%p interop=%p\n",
@@ -1378,7 +1384,28 @@ void Renderer::RenderFrameRT() {
     }
     WriteTimestamp(cmd, TS_HYBRID);
 
-    // 0.5 NRC update pass: trace at training resolution to generate training data
+    // The persistent world-space cache is written by raygen and resolved by
+    // compute. A clear must complete before either shader can access it.
+    const bool surfaceGI = IsSurfaceGIActive();
+    const bool clearSurfaceGI = surfelResolveReady_ && g_config.surfaceGIReset;
+    auto cacheBarrier = [&](VkPipelineStageFlags src, VkAccessFlags writes,
+                            VkPipelineStageFlags dst, VkAccessFlags accesses) {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = writes;
+        barrier.dstAccessMask = accesses;
+        vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto rtStage = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+    constexpr auto computeStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto shaderRW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (clearSurfaceGI) {
+        cacheBarrier(rtStage | computeStage, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (int i = 0; i < 2; ++i)
+            vkCmdFillBuffer(cmd, rtPipeline_->GetSurfelBuffer(i), 0, VK_WHOLE_SIZE, 0);
+        cacheBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     rtStage | computeStage, shaderRW);
+    }
 
     // 1. Path tracing dispatch (wavefront or monolithic) — NRC query mode
     interop_->TransitionForRTWrite(cmd);
@@ -1416,46 +1443,10 @@ void Renderer::RenderFrameRT() {
 
     WriteTimestamp(cmd, TS_RT);
 
-    // SHARC resolve: merge accumulation → resolved (EMA + aging + eviction)
-    if (sharcResolveReady_ && rtPipeline_->HasSHARCBuffers()) {
-        VkMemoryBarrier rtToSharc{};
-        rtToSharc.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        rtToSharc.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rtToSharc.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 1, &rtToSharc, 0, nullptr, 0, nullptr);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sharcResolvePipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-            sharcResolvePipelineLayout_, 0, 1, &sharcResolveDescriptorSet_, 0, nullptr);
-
-        // Push constants: capacity, frameIndex, accumulationFrameMax, staleFrameMax, radianceScale
-        struct { uint32_t capacity; uint32_t frameIndex; uint32_t accFrameMax; uint32_t staleMax; float radScale; } sharcPC;
-        sharcPC.capacity = RTPipeline::SHARC_CAPACITY;
-        sharcPC.frameIndex = frameIndex_;
-        sharcPC.accFrameMax = 256;
-        sharcPC.staleMax = 128;
-        sharcPC.radScale = 1000.0f;
-        vkCmdPushConstants(cmd, sharcResolvePipelineLayout_,
-            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sharcPC), &sharcPC);
-
-        // capacity / 256 threads per group
-        uint32_t groups = (RTPipeline::SHARC_CAPACITY + 255) / 256;
-        vkCmdDispatch(cmd, groups, 1, 1);
-    }
-
-    // Surfel GI resolve: merge surfel accumulation → resolved
-    if (surfelResolveReady_ && rtPipeline_->HasSurfelBuffers()) {
-        VkMemoryBarrier rtToSurfel{};
-        rtToSurfel.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        rtToSurfel.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rtToSurfel.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // after SHARC resolve
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 1, &rtToSurfel, 0, nullptr, 0, nullptr);
+    // Raygen atomically accumulates into the current frame. The compute pass
+    // incorporates those samples and leaves resolved data for the next frame.
+    if (surfaceGI) {
+        cacheBarrier(rtStage, VK_ACCESS_SHADER_WRITE_BIT, computeStage, shaderRW);
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, surfelResolvePipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1464,14 +1455,15 @@ void Renderer::RenderFrameRT() {
         struct { uint32_t capacity; uint32_t frameIndex; uint32_t accFrameMax; uint32_t staleMax; float radScale; } surfelPC;
         surfelPC.capacity = RTPipeline::SURFEL_CAPACITY;
         surfelPC.frameIndex = frameIndex_;
-        surfelPC.accFrameMax = 64;   // faster convergence than SHARC
-        surfelPC.staleMax = 128;
-        surfelPC.radScale = 1000.0f;
+        surfelPC.accFrameMax = static_cast<uint32_t>(g_config.surfaceGIHistory);
+        surfelPC.staleMax = 32;
+        surfelPC.radScale = 4096.0f;
         vkCmdPushConstants(cmd, surfelResolvePipelineLayout_,
             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(surfelPC), &surfelPC);
 
         uint32_t groups = (RTPipeline::SURFEL_CAPACITY + 255) / 256;
         vkCmdDispatch(cmd, groups, 1, 1);
+        cacheBarrier(computeStage, VK_ACCESS_SHADER_WRITE_BIT, rtStage | computeStage, shaderRW);
     }
 
     // Hair contour detection: screen-space edge detection on hairV buffer
@@ -1962,6 +1954,7 @@ void Renderer::RenderFrameRT() {
     // entire queue, before rebinding descriptors or changing shared buffers
     // (camera, lights, materials) for the next Blender redraw.
     if (!VK_CHECK(vkWaitForFences(device, 1, &ready, VK_TRUE, UINT64_MAX))) return;
+    if (clearSurfaceGI) g_config.surfaceGIReset = false;
 
     // After rendering, current transforms become previous for the next frame.
     // Without this, prevTransforms would stay stale after an object stops
@@ -2335,6 +2328,12 @@ bool Renderer::InitNRD() {
         return false;
     }
 
+    // Independent of the chosen denoiser. This also runs on the DLSS RR path.
+    if (!CreateSurfelResolvePipeline()) {
+        ShutdownSurfelResolve();
+        Log(L"[VK Renderer] Surface GI unavailable, tracing without the cache\n");
+    }
+
     // When Ray Reconstruction is active, skip NRD and composite — RR replaces them.
     // Still create G-buffers (done above) and tonemap pipeline (RR outputs HDR).
     if (dlssRRActive_) {
@@ -2396,16 +2395,6 @@ bool Renderer::InitNRD() {
         if (!CreateTonemapPipeline()) {
             Log(L"[VK Renderer] WARNING: Tonemap pipeline creation failed\n");
         }
-    }
-
-    // Create SHARC resolve pipeline
-    if (!CreateSHARCResolvePipeline()) {
-        Log(L"[VK Renderer] WARNING: SHARC resolve pipeline creation failed (non-fatal)\n");
-    }
-
-    // Create Surfel GI resolve pipeline
-    if (!CreateSurfelResolvePipeline()) {
-        Log(L"[VK Renderer] WARNING: Surfel resolve pipeline creation failed (non-fatal)\n");
     }
 
     // Create hair contour detection pipeline
@@ -3584,6 +3573,11 @@ void Renderer::ShutdownHairContour() {
 }
 
 bool Renderer::CreateSurfelResolvePipeline() {
+    if (!rtPipeline_ || !context_) return false;
+    if (surfelResolveReady_) {
+        UpdateSurfelResolveDescriptors();
+        return true;
+    }
     VkDevice device = context_->GetDevice();
 
     // Descriptor set layout: 2 SSBOs (hash entries + data)
@@ -3622,15 +3616,16 @@ bool Renderer::CreateSurfelResolvePipeline() {
         return false;
     }
     size_t fileSize = (size_t)file.tellg();
-    std::vector<char> code(fileSize);
+    if (fileSize < 20 || fileSize > (4u << 20) || fileSize % 4) return false;
+    std::vector<uint32_t> code(fileSize / 4);
     file.seekg(0);
-    file.read(code.data(), fileSize);
-    file.close();
+    if (!file.read(reinterpret_cast<char*>(code.data()), fileSize) || code.front() != 0x07230203u)
+        return false;
 
     VkShaderModuleCreateInfo moduleInfo{};
     moduleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    moduleInfo.codeSize = code.size();
-    moduleInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
+    moduleInfo.codeSize = fileSize;
+    moduleInfo.pCode = code.data();
     VkShaderModule shaderModule;
     if (vkCreateShaderModule(device, &moduleInfo, nullptr, &shaderModule) != VK_SUCCESS)
         return false;
@@ -3665,10 +3660,30 @@ bool Renderer::CreateSurfelResolvePipeline() {
     if (vkAllocateDescriptorSets(device, &allocInfo, &surfelResolveDescSet_) != VK_SUCCESS)
         return false;
 
+    // Bind real buffers only after all fallible pipeline creation steps.
+    // On failure the original dummy SSBO descriptors stay valid.
+    if (!rtPipeline_->CreateSurfelBuffers()) return false;
     UpdateSurfelResolveDescriptors();
+    g_config.surfaceGIReset = true;
     surfelResolveReady_ = true;
-    Log(L"[VK Renderer] Surfel GI resolve pipeline created\n");
+    Log(L"[VK Renderer] Surface GI ready (%u entries, 64-bit atomics)\n",
+        RTPipeline::SURFEL_CAPACITY);
     return true;
+}
+
+void Renderer::ShutdownSurfelResolve() {
+    if (!context_ || !context_->GetDevice()) return;
+    auto device = context_->GetDevice();
+    if (surfelResolvePipeline_) vkDestroyPipeline(device, surfelResolvePipeline_, nullptr);
+    if (surfelResolveDescPool_) vkDestroyDescriptorPool(device, surfelResolveDescPool_, nullptr);
+    if (surfelResolvePipelineLayout_) vkDestroyPipelineLayout(device, surfelResolvePipelineLayout_, nullptr);
+    if (surfelResolveDescSetLayout_) vkDestroyDescriptorSetLayout(device, surfelResolveDescSetLayout_, nullptr);
+    surfelResolvePipeline_ = VK_NULL_HANDLE;
+    surfelResolveDescPool_ = VK_NULL_HANDLE;
+    surfelResolveDescSet_ = VK_NULL_HANDLE;
+    surfelResolvePipelineLayout_ = VK_NULL_HANDLE;
+    surfelResolveDescSetLayout_ = VK_NULL_HANDLE;
+    surfelResolveReady_ = false;
 }
 
 void Renderer::UpdateSurfelResolveDescriptors() {
@@ -4245,6 +4260,7 @@ void Renderer::Shutdown() {
 
     // Shutdown hair contour + SHARC resolve + auto-exposure + NRD + composite + DLSS
     ShutdownHairContour();
+    ShutdownSurfelResolve();
     ShutdownSHARCResolve();
     ShutdownExposureResolve();
     ShutdownHybridGBuffer();

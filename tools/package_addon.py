@@ -1,7 +1,7 @@
-"""Package a local release DLL with the original 0.2.1 shaders, icons and DLSS.
+"""Package a local release DLL and validated viewport shaders with 0.2.1 assets.
 
 Run with Python 3.11+:
-    python tools/package_addon.py ../original.zip ../build/ignis_rt.dll ../ignis_rt_addon.zip
+    python tools/package_addon.py ../original.zip ../build/ignis_rt.dll ../ignis_rt_addon.zip --shaders ../shader-build
 
 The input is ignis_rt_0.2.1.zip from github.com/kalexis1994/ignis-rt/releases/tag/0.2.1.
 """
@@ -20,7 +20,7 @@ ADDON = ROOT / "blender" / "ignis_rt"
 RELEASE_SHA256 = "c4063aab89d720fba67f94c6fc40bf28d808c135b8f430ef21c7fb2a34dbac99"
 
 
-def build(original: Path, dll: Path, output: Path) -> None:
+def build(original: Path, dll: Path, output: Path, shaders: Path) -> None:
     if output.suffix.lower() != ".zip" or output.resolve() == original.resolve():
         raise ValueError("Choose a separate output .zip file")
 
@@ -29,6 +29,12 @@ def build(original: Path, dll: Path, output: Path) -> None:
     if not native.startswith(b"MZ"):
         raise ValueError("Expected the locally built Windows ignis_rt.dll")
     sources = {"ignis_rt/LICENSE": (ROOT / "LICENSE").read_bytes(), native_name: native}
+    if __package__:
+        from .build_shaders import read_shaders
+    else:
+        from build_shaders import read_shaders
+    for name, shader in read_shaders(shaders):
+        sources["ignis_rt/shaders/" + name] = shader
     manifest = (ADDON / "blender_manifest.toml").read_bytes()
     metadata = tomllib.loads(manifest.decode("utf-8"))
     if metadata["id"] != "ignis_rt" or metadata["type"] != "add-on":
@@ -84,5 +90,6 @@ if __name__ == "__main__":
     parser.add_argument("original", type=Path, help="Local copy of the upstream 0.2.1 ZIP")
     parser.add_argument("dll", type=Path, help="Locally built x64 Release ignis_rt.dll")
     parser.add_argument("output", type=Path, help="Target Blender extension ZIP")
+    parser.add_argument("--shaders", type=Path, required=True, help="Output directory from tools/build_shaders.py")
     args = parser.parse_args()
-    build(args.original, args.dll, args.output)
+    build(args.original, args.dll, args.output, args.shaders)

@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "ignis_rt"
-version = "0.2.2"
+version = "0.3.0"
 name = "Ignis RT Real-Time"
 tagline = "Interactive RTX path tracing in the Blender viewport"
 maintainer = "BloodyPlay"

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'blender' / 'ignis_rt'))
-from realtime import Motion, display_size, sampling
+from realtime import Motion, display_size, sampling, light_jump
 from test_texture_bindings import load_engine
 
 
@@ -42,6 +42,37 @@ class ViewportTests(unittest.TestCase):
         self.assertEqual(sampling(props, False), (4, 6))
         props.interactive = False
         self.assertEqual(sampling(props, True), (4, 6))
+
+    @staticmethod
+    def lamp(x, energy=1):
+        return (x, 0, 3, 10, 1, 0.9, 0.8, energy, 0, 0, -1, 0.1, 1, 0, 0, 0.1)
+
+    def test_many_lamps_and_cuts(self):
+        first = self.lamp(1, 10)
+        old = first + self.lamp(2)
+        self.assertFalse(light_jump(old, first + self.lamp(2.1), .12))
+        self.assertTrue(light_jump(old, first + self.lamp(-1), .12))
+        self.assertTrue(light_jump(old, first + self.lamp(2, 0), .12))
+        self.assertTrue(light_jump(old, first, .12))
+
+    def test_relight_during_animation(self):
+        props = SimpleNamespace(surface_gi=True, surface_gi_size=.12,
+                                surface_gi_history=8, indirect_only=False, debug_view='0',
+                                backface_culling=False, hybrid_rasterization=True)
+        def step(t, x, changed=True, edit=False):
+            return self.motion.relight(t, props, (1, 1, 1), changed, edit, self.lamp(x), {})
+        self.assertEqual(step(0, 0), (True, True, 2))
+        self.assertEqual(step(.03, .1), (False, False, 2))
+        self.assertEqual(step(.06, 3), (True, True, 2))
+        self.assertEqual(step(.09, 3.1), (False, False, 2))
+        self.assertEqual(step(.3, 3.1, False), (False, False, 8))
+        self.assertEqual(step(.4, 3.1, False, True), (True, False, 8))
+        props.indirect_only = True
+        self.assertEqual(step(.5, 3.1, False), (True, True, 8))
+        props.surface_gi_size = .08
+        self.assertEqual(step(.6, 3.1, False), (True, True, 8))
+        props.surface_gi_history = 1
+        self.assertEqual(step(.7, 3.2), (True, True, 1))
 
     def test_display_size(self):
         self.assertEqual(display_size(1280, 720, 1920), (1280, 720))

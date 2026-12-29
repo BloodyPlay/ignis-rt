@@ -99,6 +99,7 @@ public:
 
     bool IsDLSSActive() const { return dlssActive_; }
     bool IsDLSSRRActive() const { return dlssRRActive_; }
+    bool IsSurfaceGIActive() const;
     bool IsHybridGBufferReady() const { return hybridGBufferRendered_; }
     void GetRenderResolution(uint32_t* w, uint32_t* h) const { *w = renderWidth_; *h = renderHeight_; }
     void GetDisplayResolution(uint32_t* w, uint32_t* h) const { *w = width_; *h = height_; }
@@ -321,6 +322,7 @@ private:
     bool surfelResolveReady_ = false;
     bool CreateSurfelResolvePipeline();
     void UpdateSurfelResolveDescriptors();
+    void ShutdownSurfelResolve();
 
     // Hair contour detection compute pass
     VkPipeline hairContourPipeline_ = VK_NULL_HANDLE;

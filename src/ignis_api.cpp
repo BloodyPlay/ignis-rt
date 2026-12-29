@@ -549,16 +549,11 @@ IGNIS_API void ignis_set_camera(const float* viewInverse, const float* projInver
         memcpy(cam.lights, s_lightData, uboLights * 16 * sizeof(float));
     }
 
-    // SHARC radiance cache: pass buffer device addresses + grid parameters
-    if (g_renderer && g_renderer->GetRTPipeline() && g_renderer->GetRTPipeline()->HasSHARCBuffers()) {
-        auto* rtp = g_renderer->GetRTPipeline();
-        cam.sharcHashEntriesAddr = rtp->GetSHARCHashEntriesAddr();
-        cam.sharcAccumulationAddr = rtp->GetSHARCAccumulationAddr();
-        cam.sharcResolvedAddr = rtp->GetSHARCResolvedAddr();
-        cam.sharcCapacity = rtp->SHARC_CAPACITY;
-        cam.sharcSceneScale = 1.0f;     // meters — adjust for scene scale
-        cam.sharcRadianceScale = 1e3f;   // quantization for uint accumulation
-    }
+    // Preserve the published UBO layout. SHARC bindings remain dummy buffers.
+    cam.sharcCapacity = 0;
+    cam.sharcSceneScale = cfg->surfaceGISize;
+    cam.sharcRadianceScale = cfg->indirectOnly ? 1.0f : 0.0f;
+    cam.sharcPad = g_renderer->IsSurfaceGIActive() ? acpt::vk::RTPipeline::SURFEL_CAPACITY : 0;
 
     // Scene AABB for early sky-ray rejection (packed into jitterPattern[0..7])
     // jitterPattern[0].xyz = sceneMin, jitterPattern[1].xyz = sceneMax (as float bits in int32)
@@ -682,6 +677,11 @@ IGNIS_API void ignis_set_float(const char* key, float value) {
     else if (strcmp(key, "saturation") == 0)         cfg->ptSaturation = value;
     else if (strcmp(key, "contrast") == 0)           cfg->ptContrast = value;
     else if (strcmp(key, "gi_intensity") == 0)       cfg->ptGIIntensity = value;
+    else if (strcmp(key, "surface_gi_size") == 0 && std::isfinite(value)) {
+        const float size = value < 0.01f ? 0.01f : (value > 2.0f ? 2.0f : value);
+        if (cfg->surfaceGISize != size) cfg->surfaceGIReset = true;
+        cfg->surfaceGISize = size;
+    }
     else if (strcmp(key, "sun_azimuth") == 0)        cfg->sunAzimuth = value;
     else if (strcmp(key, "sun_elevation") == 0)      cfg->sunElevation = value;
     else if (strcmp(key, "sun_intensity") == 0)      cfg->sunIntensity = value;
@@ -756,6 +756,14 @@ IGNIS_API void ignis_set_int(const char* key, int value) {
     else if (strcmp(key, "dof_blades") == 0)        cfg->dofBlades = value;
     else if (strcmp(key, "backface_culling") == 0) cfg->backfaceCulling = (value != 0);
     else if (strcmp(key, "restir_di") == 0)      cfg->restirDI = (value != 0);
+    else if (strcmp(key, "surface_gi") == 0) {
+        if (cfg->surfaceGI != (value != 0)) cfg->surfaceGIReset = true;
+        cfg->surfaceGI = value != 0;
+    }
+    else if (strcmp(key, "surface_gi_reset") == 0 && value) cfg->surfaceGIReset = true;
+    else if (strcmp(key, "indirect_only") == 0) cfg->indirectOnly = value != 0;
+    else if (strcmp(key, "surface_gi_history") == 0)
+        cfg->surfaceGIHistory = value < 1 ? 1 : (value > 32 ? 32 : value);
     else if (strcmp(key, "hdri_tex_index") == 0)  cfg->hdriTexIndex = value;
     else if (strcmp(key, "reset_history") == 0 && value != 0) {
         if (g_renderer) g_renderer->ResetFrameIndex();
@@ -767,6 +775,10 @@ IGNIS_API int ignis_get_int(const char* key) {
 
     // Renderer state queries
     if (strcmp(key, "dlss_active") == 0)      return g_renderer && g_renderer->IsDLSSActive() ? 1 : 0;
+    if (strcmp(key, "surface_gi_active") == 0) return g_renderer && g_renderer->IsSurfaceGIActive() ? 1 : 0;
+    if (strcmp(key, "surface_gi") == 0) return acpt::g_config.surfaceGI ? 1 : 0;
+    if (strcmp(key, "indirect_only") == 0) return acpt::g_config.indirectOnly ? 1 : 0;
+    if (strcmp(key, "surface_gi_history") == 0) return acpt::g_config.surfaceGIHistory;
     if (strcmp(key, "dlss_rr_active") == 0)    return g_renderer && g_renderer->IsDLSSRRActive() ? 1 : 0;
     if (strcmp(key, "nrd_active") == 0)        return g_renderer && g_renderer->IsDLSSActive() && !g_renderer->IsDLSSRRActive() ? 1 : 0;
     if (strcmp(key, "display_width") == 0)     return g_renderer ? (int)g_renderer->GetRenderWidth() : 0;
@@ -794,6 +806,7 @@ IGNIS_API int ignis_get_int(const char* key) {
 }
 
 IGNIS_API float ignis_get_float(const char* key) {
+    if (key && strcmp(key, "surface_gi_size") == 0) return acpt::g_config.surfaceGISize;
     if (!key || !g_renderer) return 0.0f;
     // GPU stage timings: 0=HybridRaster, 1=RTTrace, 2=HairContour, 3=Denoise, 4=Composite, 5=Tonemap, 6=Total
     if (strcmp(key, "gpu_time_hybrid") == 0)       return g_renderer->GetGpuStageMs(0);

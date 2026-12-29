@@ -264,6 +264,26 @@ bool Context::CreateLogicalDevice() {
         }
     }
 
+    // Viewport raygen uses 64-bit SSBO atomics for the world-space cache.
+    // A runtime branch cannot disable a capability declared by a SPIR-V module.
+    if (rayQuerySupported_) {
+        VkPhysicalDeviceVulkan12Features available12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        available.pNext = &available12;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &available);
+        if (!available.features.shaderInt64 || !available12.shaderBufferInt64Atomics ||
+            !available12.scalarBlockLayout || !available12.bufferDeviceAddress ||
+            !available12.shaderSampledImageArrayNonUniformIndexing ||
+            !available12.runtimeDescriptorArray || !available12.descriptorBindingPartiallyBound ||
+            !available.features.shaderStorageImageExtendedFormats ||
+            !available.features.shaderStorageImageWriteWithoutFormat) {
+            Log(L"[VK Context] Missing required Vulkan raygen capabilities (int64 atomics=%u, scalar layout=%u, BDA=%u, nonuniform indexing=%u)\n",
+                available12.shaderBufferInt64Atomics, available12.scalarBlockLayout,
+                available12.bufferDeviceAddress, available12.shaderSampledImageArrayNonUniformIndexing);
+            return false;
+        }
+    }
+
     // Chain features structs for Vulkan 1.2+ features
     VkPhysicalDeviceBufferDeviceAddressFeatures bdaFeatures{};
     bdaFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
@@ -273,6 +293,7 @@ bool Context::CreateLogicalDevice() {
     indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
     indexingFeatures.descriptorBindingPartiallyBound = VK_TRUE;
     indexingFeatures.runtimeDescriptorArray = VK_TRUE;
+    indexingFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     indexingFeatures.pNext = &bdaFeatures;
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures{};
@@ -290,11 +311,15 @@ bool Context::CreateLogicalDevice() {
     rqFeatures.rayQuery = VK_TRUE;
     rqFeatures.pNext = &rtpFeatures;
 
-    // Shader atomic int64 (required for SHARC radiance cache)
+    // Append at the tail. Overwriting rtpFeatures.pNext would drop the AS,
+    // descriptor indexing and buffer device address feature structures.
+    VkPhysicalDeviceScalarBlockLayoutFeatures scalar{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
+    scalar.scalarBlockLayout = VK_TRUE;
+    bdaFeatures.pNext = &scalar;
     VkPhysicalDeviceShaderAtomicInt64Features atomicInt64Features{};
     atomicInt64Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
     atomicInt64Features.shaderBufferInt64Atomics = VK_TRUE;
-    rtpFeatures.pNext = &atomicInt64Features;
+    scalar.pNext = &atomicInt64Features;
 
     // Shader clock feature (per-pixel timing)
     VkPhysicalDeviceShaderClockFeaturesKHR clockFeatures{};
@@ -319,6 +344,7 @@ bool Context::CreateLogicalDevice() {
     VkPhysicalDeviceFeatures deviceFeatures{};
     deviceFeatures.samplerAnisotropy = VK_TRUE;
     deviceFeatures.shaderInt64 = VK_TRUE;
+    deviceFeatures.shaderStorageImageExtendedFormats = rayQuerySupported_ ? VK_TRUE : VK_FALSE;
     deviceFeatures.shaderStorageImageWriteWithoutFormat = VK_TRUE;
 
     // Device create info

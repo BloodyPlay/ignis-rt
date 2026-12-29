@@ -121,9 +121,9 @@ struct CameraUBO {
     uint64_t sharcAccumulationAddr;
     uint64_t sharcResolvedAddr;
     uint32_t sharcCapacity;
-    float    sharcSceneScale;
-    float    sharcRadianceScale;
-    uint32_t sharcPad;
+    float    sharcSceneScale; // Surface GI cell size in meters
+    float    sharcRadianceScale; // 1.0 selects indirect-only output through DLSS
+    uint32_t sharcPad;        // Surface GI capacity (zero disables all cache access)
 };
 
 // Pick result from GPU raycast
@@ -330,6 +330,7 @@ private:
     VkBuffer surfelBuffer_[2] = {};      // [0]=hashEntries (uint64), [1]=data (accum+resolved)
     VkDeviceMemory surfelMemory_[2] = {};
     bool surfelCreated_ = false;
+    void DestroySurfelBuffers();
     bool CreateSHARCBuffers();
     void DestroySHARCBuffers();
 

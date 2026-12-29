@@ -1,167 +1,87 @@
-// ============================================================
-// Surfel GI Cache — surface-based irradiance cache
-// Based on EA SEED's GIBS (SIGGRAPH 2021) architecture.
-// Reuses SHARC spatial hash infrastructure for code reuse.
-// ============================================================
-
 #ifndef SURFEL_GI_GLSL
 #define SURFEL_GI_GLSL
 
-// ============================================================
-// Configuration
-// ============================================================
-#define SURFEL_RADIANCE_SCALE    1000.0  // float→uint quantization for atomicAdd
-#define SURFEL_BUCKET_SIZE       16u     // linear probe window for hash collisions
-#define SURFEL_SAMPLE_THRESHOLD  4u      // min samples before cache is trusted
-#define SURFEL_LOG_BASE          2.0     // logarithmic LOD base
-#define SURFEL_GRID_SCALE_MULT   2.0     // finer grid than SHARC (2x resolution)
+// One world-space cell stores diffuse incident radiance (irradiance / pi).
+// Layout: 64-bit key + 4 atomic uints + 3 resolved floats and packed history.
+// Resolve runs separately, so a ray never reads another ray's partial result.
+const uint GI_INVALID = 0xffffffffu;
+const uint GI_MAX_BATCH = 8192u;
+const float GI_FIXED = 4096.0;
 
-// ============================================================
-// Grid parameters (identical to SHARC for code reuse)
-// ============================================================
+uint giMix(uint v) {
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16);
+}
 
-struct SurfelGridParams {
-    vec3  cameraPosition;
-    float sceneScale;
+// Dither the grid lookup across frames. Keeping surface orientation, material
+// and instance in the key limits cross-wall and cross-object light leaks.
+uint64_t giKey(vec3 P, vec3 N, uint instance, uint material, uint seed) {
+    float base = max(cam.sharcSceneScale, 0.01);
+    float dist = distance(P, cam.viewInverse[3].xyz);
+    float level = floor(log2(max(1.0, dist / (base * 96.0))));
+    float cellSize = base * exp2(level);
+    uint h = giMix(seed);
+    vec3 jitter = vec3(uvec3(h, h >> 10, h >> 20) & 1023u) / 1024.0 - 0.5;
+    // Tangential jitter smooths cell boundaries without alternating layers
+    // on a flat floor at e.g. z == 0.
+    jitter -= N * dot(N, jitter);
+    uvec3 cell = uvec3(ivec3(floor(P / cellSize + jitter * 0.8)));
+    uvec3 n = uvec3(clamp(round(N * 7.0) + 7.0, vec3(0), vec3(14)));
+    uint orientation = n.x | (n.y << 4) | (n.z << 8) | (uint(level) << 12);
+    uint a = giMix(cell.x * 0x8da6b343u ^ cell.y * 0xd8163841u ^ cell.z * 0xcb1ab31fu);
+    uint b = giMix(instance * 0x9e3779b9u ^ material * 0x7f4a7c15u ^ orientation);
+    uint lo = giMix(a ^ b);
+    uint hi = giMix(cell.x + 3329u * cell.y + 17431u * cell.z + 7573u * b);
+    return (uint64_t(hi) << 32) | uint64_t(lo | 1u);
+}
+
+// A small fixed bucket bounds work when full. Keep searching past an empty
+// slot because the resolve pass independently retires stale entries.
+uint giAcquire(uint64_t key, uint capacity) {
+    uint start = uint(key >> 1) & (capacity - 1u);
+    uint vacant = GI_INVALID;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint slot = (start + i) & (capacity - 1u);
+        uint64_t found = atomicAdd(_surfelHashEntries.keys[slot], uint64_t(0));
+        if (found == key) return slot;
+        if (found == uint64_t(0) && vacant == GI_INVALID) vacant = slot;
+    }
+    if (vacant == GI_INVALID) return GI_INVALID;
+    uint64_t old = atomicCompSwap(_surfelHashEntries.keys[vacant], uint64_t(0), key);
+    return (old == uint64_t(0) || old == key) ? vacant : GI_INVALID;
+}
+
+vec4 giRead(uint slot, uint capacity) {
+    if (slot == GI_INVALID) return vec4(0);
+    uint i = (capacity + slot) * 4u;
+    uint meta = _surfelData.data[i + 3u];
+    float weight = min(float(meta & 65535u) / 12.0, 1.0);
+    weight *= 1.0 - smoothstep(4.0, 24.0, float(meta >> 16));
+    return vec4(uintBitsToFloat(_surfelData.data[i]),
+                uintBitsToFloat(_surfelData.data[i+1u]),
+                uintBitsToFloat(_surfelData.data[i+2u]), weight);
+}
+
+struct GIRecord {
+    uint slot;
+    vec3 before;
+    vec3 gain;
 };
 
-// Compute voxel level based on distance from camera
-uint surfelGetLevel(vec3 worldPos, SurfelGridParams grid) {
-    float dist = length(worldPos - grid.cameraPosition);
-    float level = log2(max(dist * grid.sceneScale, 1.0)) / log2(SURFEL_LOG_BASE);
-    return uint(max(level, 0.0));
+void giWrite(GIRecord rec, vec3 endValue) {
+    if (rec.slot == GI_INVALID) return;
+    vec3 incident = (endValue - rec.before) / max(rec.gain, vec3(0.0001));
+    if (any(isnan(incident)) || any(isinf(incident))) return;
+    // Bound a batch to 8192 * 64 * 4096 per component, below UINT_MAX.
+    uint i = rec.slot * 4u;
+    if (atomicAdd(_surfelData.data[i + 3u], 1u) >= GI_MAX_BATCH) return;
+    uvec3 v = uvec3(round(clamp(incident, vec3(0.0), vec3(64.0)) * GI_FIXED));
+    atomicAdd(_surfelData.data[i], v.x);
+    atomicAdd(_surfelData.data[i+1u], v.y);
+    atomicAdd(_surfelData.data[i+2u], v.z);
 }
 
-// Voxel size at a given level
-float surfelVoxelSize(uint level, SurfelGridParams grid) {
-    return pow(SURFEL_LOG_BASE, float(level)) / max(grid.sceneScale, 1e-6);
-}
-
-// 64-bit hash key from world position + level + normal octant
-uint64_t surfelHashKey(vec3 worldPos, vec3 normal, SurfelGridParams grid) {
-    uint level = surfelGetLevel(worldPos, grid);
-    float voxelSize = surfelVoxelSize(level, grid);
-    ivec3 gridPos = ivec3(floor(worldPos / voxelSize));
-
-    // Pack: 17 bits per axis + 10 bits level + 3 bits normal = 64 bits
-    uint64_t key = (uint64_t(gridPos.x & 0x1FFFF) << 0)
-                 | (uint64_t(gridPos.y & 0x1FFFF) << 17)
-                 | (uint64_t(gridPos.z & 0x1FFFF) << 34)
-                 | (uint64_t(level & 0x3FF) << 51);
-
-    // Encode dominant normal direction (3 bits)
-    uint normalBits = 0u;
-    vec3 absN = abs(normal);
-    if (absN.x > absN.y && absN.x > absN.z) normalBits = (normal.x > 0.0) ? 0u : 1u;
-    else if (absN.y > absN.z)                normalBits = (normal.y > 0.0) ? 2u : 3u;
-    else                                      normalBits = (normal.z > 0.0) ? 4u : 5u;
-    key |= uint64_t(normalBits & 0x7) << 61;
-
-    return (key == 0u) ? uint64_t(1u) : key;
-}
-
-// Jenkins 32-bit hash
-uint surfelJenkins(uint a) {
-    a = (a + 0x7ed55d16u) + (a << 12);
-    a = (a ^ 0xc761c23cu) ^ (a >> 19);
-    a = (a + 0x165667b1u) + (a << 5);
-    a = (a + 0xd3a2646cu) ^ (a << 9);
-    a = (a + 0xfd7046c5u) + (a << 3);
-    a = (a ^ 0xb55a4f09u) ^ (a >> 16);
-    return a;
-}
-
-uint surfelHash64to32(uint64_t key) {
-    return surfelJenkins(uint(key & 0xFFFFFFFFu)) ^ surfelJenkins(uint(key >> 32));
-}
-
-uint surfelGetSlot(uint64_t key, uint capacity) {
-    return surfelHash64to32(key) % capacity;
-}
-
-// ============================================================
-// Hash Map Operations — uses independent surfel buffers (bindings 32-33)
-// ============================================================
-
-// Insert a hash key, return slot index (or 0xFFFFFFFF if failed)
-uint surfelInsert(uint64_t key, uint capacity) {
-    uint baseSlot = surfelGetSlot(key, capacity);
-    for (uint i = 0u; i < SURFEL_BUCKET_SIZE; i++) {
-        uint slot = (baseSlot + i) % capacity;
-        uint64_t existing = atomicCompSwap(
-            _surfelHashEntries.keys[slot], uint64_t(0u), key);
-        if (existing == uint64_t(0u) || existing == key) {
-            return slot;
-        }
-    }
-    return 0xFFFFFFFFu;
-}
-
-// Find a hash key, return slot index (or 0xFFFFFFFF if not found)
-uint surfelFind(uint64_t key, uint capacity) {
-    uint baseSlot = surfelGetSlot(key, capacity);
-    for (uint i = 0u; i < SURFEL_BUCKET_SIZE; i++) {
-        uint slot = (baseSlot + i) % capacity;
-        uint64_t stored = _surfelHashEntries.keys[slot];
-        if (stored == key) return slot;
-        if (stored == uint64_t(0u)) return 0xFFFFFFFFu;
-    }
-    return 0xFFFFFFFFu;
-}
-
-// Resolved data offset (second region of combined buffer)
-uint surfelResolvedOffset(uint slot, uint capacity) {
-    return capacity * 4u + slot * 4u;
-}
-
-// Add radiance to accumulation buffer (region 0 of surfel data)
-void surfelAccumulate(uint slot, vec3 radiance, uint capacity) {
-    vec3 scaled = radiance * float(SURFEL_RADIANCE_SCALE);
-    uvec3 uScaled = uvec3(max(scaled, vec3(0.0)));
-    if (uScaled.x > 0u) atomicAdd(_surfelData.data[slot * 4u + 0u], uScaled.x);
-    if (uScaled.y > 0u) atomicAdd(_surfelData.data[slot * 4u + 1u], uScaled.y);
-    if (uScaled.z > 0u) atomicAdd(_surfelData.data[slot * 4u + 2u], uScaled.z);
-    atomicAdd(_surfelData.data[slot * 4u + 3u], 1u);
-}
-
-// ============================================================
-// Surfel Query — get cached irradiance at a world position
-// Returns true if valid cached data found, writes to outIrradiance
-// ============================================================
-
-bool surfelGetCachedIrradiance(vec3 worldPos, vec3 normal,
-                                SurfelGridParams grid, uint capacity,
-                                out vec3 outIrradiance) {
-    outIrradiance = vec3(0.0);
-
-    uint64_t key = surfelHashKey(worldPos, normal, grid);
-    uint slot = surfelFind(key, capacity);
-    if (slot == 0xFFFFFFFFu) return false;
-
-    // Read resolved irradiance (region 1 of surfel data)
-    uint rOff = surfelResolvedOffset(slot, capacity);
-    float r = uintBitsToFloat(_surfelData.data[rOff + 0u]);
-    float g = uintBitsToFloat(_surfelData.data[rOff + 1u]);
-    float b = uintBitsToFloat(_surfelData.data[rOff + 2u]);
-    uint meta = _surfelData.data[rOff + 3u];
-
-    // Check sample count (low 16 bits of meta)
-    uint sampleCount = meta & 0xFFFFu;
-    if (sampleCount < SURFEL_SAMPLE_THRESHOLD) return false;
-
-    outIrradiance = vec3(r, g, b);
-    return true;
-}
-
-// ============================================================
-// Sparse update pixel selection (4% of pixels update surfels)
-// ============================================================
-
-bool surfelIsUpdatePixel(ivec2 pixel, uint frameIndex) {
-    // 5x5 grid = 25 pixels, 1 per frame → 4% update rate
-    uint hash = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frameIndex * 26699u;
-    hash = (hash ^ (hash >> 16u)) * 0x45d9f3bu;
-    return (hash % 25u) == 0u;
-}
-
-#endif // SURFEL_GI_GLSL
+#endif

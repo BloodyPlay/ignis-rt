@@ -9,12 +9,56 @@ def display_size(width, height, limit):
     return tuple(max(2, round(value * scale / 2) * 2) for value in (width, height))
 
 
+def light_jump(previous, current, cell):
+    """Detect discontinuities in the renderer's 16-float local-light records."""
+    if previous is None or len(previous) != len(current):
+        return True
+    for i in range(0, len(current), 16):
+        if math.dist(previous[i:i+3], current[i:i+3]) > max(0.25, 4 * cell):
+            return True
+        # Compare emitted RGB rather than a derived global brightness so
+        # turning off one lamp in a large rig is still detected.
+        for k in (4, 5, 6):
+            a = previous[i+k] * previous[i+7]
+            b = current[i+k] * current[i+7]
+            if abs(a - b) > 0.25 * max(abs(a), abs(b), 1e-6):
+                return True
+        if math.dist(previous[i+8:i+11], current[i+8:i+11]) > 0.25:
+            return True
+    return False
+
+
 class Motion:
     """Detect navigation before the renderer adds temporal jitter."""
 
     def __init__(self):
         self.previous = None
         self.last_motion = -math.inf
+        self.last_relight = -math.inf
+        self.gi_state = None
+        self.lights = None
+        self.sun = None
+
+    def relight(self, now, props, world, lighting, geometry, lights, sun):
+        """Invalidate surface lighting independently from DLSS camera history."""
+        state = (props.surface_gi, props.surface_gi_size, props.indirect_only,
+                 props.debug_view, props.backface_culling, props.hybrid_rasterization, world)
+        settings = self.gi_state != state
+        self.gi_state = state
+        # A discrete lighting switch must not leave the old image on screen.
+        # During a drag keep motion vectors and temporal denoising alive.
+        reset_image = settings
+        if lighting:
+            reset_image |= (now - self.last_relight > 0.2 or sun != self.sun or
+                            light_jump(self.lights, lights, props.surface_gi_size))
+            self.last_relight = now
+        self.lights, self.sun = lights, sun
+        # For a continuous light animation, favor new samples without
+        # discarding visibility and all previously lit cells on every frame.
+        history = props.surface_gi_history
+        if now - self.last_relight < 0.15:
+            history = min(history, 2)
+        return reset_image or geometry, reset_image, history
 
     def update(self, now, camera, frame, navigating, changed, hold):
         view = tuple(camera["view"])

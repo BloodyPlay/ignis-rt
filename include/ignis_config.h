@@ -147,6 +147,13 @@ struct PathTracerConfig {
     // Scene AABB for early sky-ray rejection (computed from TLAS instances)
     float sceneAABBMin[3]    = {0, 0, 0};
     float sceneAABBMax[3]    = {0, 0, 0};  // min == max means invalid (not set)
+
+    // Surface irradiance cache. Reset is consumed after a successful GPU clear.
+    bool  surfaceGI          = true;
+    bool  surfaceGIReset     = true;
+    int   surfaceGIHistory   = 8;
+    float surfaceGISize      = 0.12f;
+    bool  indirectOnly       = false;
 };
 
 } // namespace acpt
