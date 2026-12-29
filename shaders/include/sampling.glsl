@@ -39,7 +39,9 @@ vec3 sampleGGX_VNDF(vec2 u, vec3 V, vec3 N, float alpha) {
     // Orthonormal basis in hemisphere space
     float lensq = Vh.x * Vh.x + Vh.z * Vh.z;
     vec3 T1h = lensq > 0.0 ? vec3(-Vh.z, 0.0, Vh.x) / sqrt(lensq) : vec3(1, 0, 0);
-    vec3 T2h = cross(Vh, T1h);
+    // Y is the pole of our local hemisphere. The disk warp must bend
+    // toward it, especially when looking along a polished surface.
+    vec3 T2h = cross(T1h, Vh);
 
     // Uniform disk sample
     float r = sqrt(u.x);
@@ -47,7 +49,7 @@ vec3 sampleGGX_VNDF(vec2 u, vec3 V, vec3 N, float alpha) {
     float t1 = r * cos(phi);
     float t2 = r * sin(phi);
     float s = 0.5 * (1.0 + Vh.y);
-    t2 = (1.0 - s) * sqrt(1.0 - t1 * t1) + s * t2;
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
 
     // Microfacet normal in hemisphere space
     vec3 Nh = t1 * T1h + t2 * T2h + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;

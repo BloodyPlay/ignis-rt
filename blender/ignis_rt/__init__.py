@@ -110,12 +110,29 @@ def _tag_redraw(self, context):
             area.tag_redraw()
 
 
+def _update_target(self, context):
+    if engine._ignis_initialized and context and context.scene:
+        if engine._capture_restart_config(context.scene) != engine._ignis_init_config:
+            engine._restart_requested = True
+    _tag_redraw(self, context)
+
+
 class IgnisRTSceneProperties(bpy.types.PropertyGroup):
     """Scene-level settings shown in Render properties."""
 
     # (Sky & Lighting removed — sun/ambient/sky now come from Blender World settings)
 
     # -- Quality --
+    target_60: BoolProperty(
+        name="Target 60 FPS", default=False, options=set(),
+        description="Use a smaller DLSS viewport and one sample per frame. Disable to restore manual settings",
+        update=_update_target,
+    )
+    stabilize_reflections: BoolProperty(
+        name="Stabilize Reflections", default=True,
+        description="Use motion vectors while navigating and accumulate fine highlights after DLSS at rest",
+        update=_tag_redraw,
+    )
     surface_gi: BoolProperty(
         name="Dynamic Global Illumination", default=True,
         description="Reuse indirect light on world-space surfaces, including those seen through reflections",
@@ -148,10 +165,16 @@ class IgnisRTSceneProperties(bpy.types.PropertyGroup):
     )
     display_limit: EnumProperty(
         name="Longest Edge",
-        items=[('1280', "1280 px", "For complex scenes or limited GPU memory"),
-               ('1600', "1600 px", "Reduced display resolution"),
-               ('1920', "1920 px", "Limit large viewports to 1920 pixels"),
-               ('0', "Full Viewport", "Use the viewport size without a limit")],
+        # Blender saves the numeric item value. Preserve IDs from 0.2/0.3.
+        items=[('832', "832 px", "Lowest display cost", 4),
+               ('896', "896 px", "Fast interactive display", 5),
+               ('960', "960 px", "Reduced GPU load", 6),
+               ('1024', "1024 px", "Lower GPU load", 7),
+               ('1152', "1152 px", "Intermediate resolution", 8),
+               ('1280', "1280 px", "For complex scenes or limited GPU memory", 0),
+               ('1600', "1600 px", "Reduced display resolution", 1),
+               ('1920', "1920 px", "Limit large viewports to 1920 pixels", 2),
+               ('0', "Full Viewport", "Use the viewport size without a limit", 3)],
         default='1920', options=set(),
         description="Maximum output size before display scaling. Rebuilds the renderer",
         update=_tag_redraw,
@@ -311,9 +334,24 @@ class IGNIS_OT_realtime(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class IGNIS_OT_realtime_60(bpy.types.Operator):
+    bl_idname = "ignis.realtime_60"
+    bl_label = "Ignis RT 60 FPS"
+    bl_description = "Start interactive rendering with the 60 FPS profile. Frame rate depends on the scene"
+
+    @classmethod
+    def poll(cls, context):
+        return IGNIS_OT_realtime.poll(context)
+
+    def execute(self, context):
+        context.scene.ignis_rt.target_60 = True
+        return bpy.ops.ignis.realtime()
+
+
 def _draw_realtime(self, context):
     self.layout.separator()
     self.layout.operator("ignis.realtime", icon='SHADING_RENDERED')
+    self.layout.operator("ignis.realtime_60", icon='TIME')
 
 
 class IGNIS_OT_set_fps_position(bpy.types.Operator):
@@ -393,6 +431,11 @@ class IGNIS_PT_sampling(bpy.types.Panel):
         props = context.scene.ignis_rt
         layout.use_property_split = True
         layout.use_property_decorate = False
+        layout.prop(props, "target_60")
+        layout.prop(props, "stabilize_reflections")
+        if props.target_60:
+            layout.label(text="1 sample, 2 bounces, dynamic GI available")
+            return
         layout.prop(props, "interactive")
         if props.interactive:
             layout.prop(props, "settle_delay")
@@ -453,8 +496,11 @@ class IGNIS_PT_dlss(bpy.types.Panel):
         props = context.scene.ignis_rt
         layout.use_property_split = True
         layout.use_property_decorate = False
-        layout.prop(props, "dlss_quality")
-        layout.prop(props, "display_limit")
+        if props.target_60:
+            layout.label(text=f"Performance · {engine.realtime.TARGET_EDGE} px maximum")
+        else:
+            layout.prop(props, "dlss_quality")
+            layout.prop(props, "display_limit")
         if engine._ignis_initialized:
             if engine._capture_restart_config(context.scene) != engine._ignis_init_config:
                 layout.label(text="Restart needed to apply changes", icon='INFO')
@@ -596,6 +642,7 @@ def register():
     bpy.utils.register_class(IgnisRTPreferences)
     bpy.utils.register_class(IgnisRTSceneProperties)
     bpy.utils.register_class(IGNIS_OT_realtime)
+    bpy.utils.register_class(IGNIS_OT_realtime_60)
     bpy.utils.register_class(IGNIS_OT_apply_display)
     bpy.types.VIEW3D_MT_view.append(_draw_realtime)
     bpy.utils.register_class(IGNIS_OT_set_fps_position)
@@ -676,6 +723,7 @@ def unregister():
     bpy.utils.unregister_class(IGNIS_OT_reload_scene)
     bpy.utils.unregister_class(IGNIS_OT_set_fps_position)
     bpy.types.VIEW3D_MT_view.remove(_draw_realtime)
+    bpy.utils.unregister_class(IGNIS_OT_realtime_60)
     bpy.utils.unregister_class(IGNIS_OT_realtime)
     bpy.utils.unregister_class(IGNIS_OT_apply_display)
     del bpy.types.Scene.ignis_rt

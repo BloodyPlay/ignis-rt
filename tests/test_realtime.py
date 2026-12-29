@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'blender' / 'ignis_rt'))
-from realtime import Motion, display_size, sampling, light_jump
+from realtime import Motion, display_size, display_settings, sampling, light_jump, TARGET_EDGE
 from test_texture_bindings import load_engine
 
 
@@ -42,6 +42,38 @@ class ViewportTests(unittest.TestCase):
         self.assertEqual(sampling(props, False), (4, 6))
         props.interactive = False
         self.assertEqual(sampling(props, True), (4, 6))
+
+    def test_frame_budget_is_reversible(self):
+        props = SimpleNamespace(interactive=True, samples_per_pixel=4, max_bounces=6,
+                                dlss_quality="4", display_limit="1920", target_60=True)
+        self.assertEqual(display_settings(props), (2, TARGET_EDGE))
+        self.assertEqual(sampling(props, True), (1, 2))
+        self.assertEqual(sampling(props, False), (1, 2))
+        props.target_60 = False
+        self.assertEqual(display_settings(props), (4, 1920))
+        self.assertEqual(sampling(props, False), (4, 6))
+
+    def test_history_resets_on_motion_and_appearance_changes(self):
+        track = self.motion.accumulate
+        self.assertEqual(track(True, False, "AgX"), 0)
+        self.assertEqual(track(True, False, "AgX"), 1)
+        for i in range(500):
+            self.assertEqual(track(True, False, "AgX"), min(i + 2, 250))
+        self.assertEqual(track(True, True, "AgX"), 0)
+        self.assertEqual(track(True, False, "AgX"), 1)
+        self.assertEqual(track(True, False, "Standard"), 0)
+        self.assertEqual(track(True, False, "Standard"), 1)
+        self.assertEqual(track(False, False, "Standard"), 0)
+
+    def test_motion_uses_only_two_frame_reprojection(self):
+        track = self.motion.accumulate
+        self.assertEqual(track(True, True, "AgX", True), 0)
+        self.assertEqual(track(True, False, "AgX", True), 1)
+        self.assertEqual(track(True, False, "AgX", True), 2)
+        self.assertEqual(track(True, False, "AgX", True), 2)
+        self.assertEqual(track(True, False, "AgX", False), 3)
+        self.assertEqual(track(True, False, "AgX", True), 2)
+        self.assertEqual(track(True, True, "AgX", True), 0)
 
     @staticmethod
     def lamp(x, energy=1):

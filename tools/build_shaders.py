@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "shaders"
-SHADERS = ("raygen_blender.rgen", "surfel_resolve.comp")
+SHADERS = ("raygen_blender.rgen", "surfel_resolve.comp", "tonemap.comp")
 TARGET = "vulkan1.2"
 
 

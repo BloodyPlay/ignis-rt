@@ -349,6 +349,7 @@ def _bake_view_transform_lut(scene):
 
 
 _packed_shader = None
+_packed_batch = None
 
 
 def _display_shader():
@@ -391,21 +392,23 @@ def _display_shader():
 
 def _draw_texture_flipped(texture, w, h):
     """Present display-ready pixels with a vertical flip in the active viewport."""
+    global _packed_batch
     gpu.state.blend_set('NONE')
     gpu.state.depth_test_set('NONE')
     gpu.state.depth_mask_set(False)
 
     shader = _display_shader()
-    batch = batch_for_shader(
-        shader, 'TRI_STRIP',
-        {
-            "pos": ((0, 0), (1, 0), (0, 1), (1, 1)),
-            "texCoord": ((0, 1), (1, 1), (0, 0), (1, 0)),
-        },
-    )
+    if _packed_batch is None:
+        _packed_batch = batch_for_shader(
+            shader, 'TRI_STRIP',
+            {
+                "pos": ((0, 0), (1, 0), (0, 1), (1, 1)),
+                "texCoord": ((0, 1), (1, 1), (0, 0), (1, 0)),
+            },
+        )
     shader.bind()
     shader.uniform_sampler("frameTex", texture)
-    batch.draw(shader)
+    _packed_batch.draw(shader)
 
 
 # ── Module-level state — survives engine instance recreation ──
@@ -451,9 +454,10 @@ def _capture_restart_config(scene):
     """Capture the subset of settings that require a renderer restart."""
     try:
         props = scene.ignis_rt
+        dlss, limit = realtime.display_settings(props)
         return {
-            "dlss_quality": int(props.dlss_quality),
-            "display_limit": int(props.display_limit),
+            "dlss_quality": dlss,
+            "display_limit": limit,
             "use_wavefront": bool(props.use_wavefront),
         }
     except Exception:
@@ -650,7 +654,7 @@ def _ignis_shutdown():
     global _ignis_frame_index, _ignis_full_dirty, _ignis_materials_dirty, _ignis_objects_dirty
     global _ignis_changed_objects, _ignis_cached_tlas, _ignis_objkey_to_tlas
     global _ignis_instance_count
-    global _motion, _packed_shader
+    global _motion, _packed_shader, _packed_batch
     global _load_stage, _ignis_last_draw_time
     global _ignis_cm_lut_signature, _ignis_cm_lut_valid
     global _ignis_rendering
@@ -693,7 +697,7 @@ def _ignis_shutdown():
         _ignis_cm_lut_signature = None
         _ignis_cm_lut_valid = False
         _motion = realtime.Motion()
-        _packed_shader = None
+        _packed_batch = _packed_shader = None
         from . import perf_overlay
         perf_overlay.reset()
         _load_stage = LOAD_IDLE
@@ -799,10 +803,11 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                 # The LUT can only be uploaded after the renderer exists.
                 props = bpy.context.scene.ignis_rt
                 _ignis_init_config = _capture_restart_config(bpy.context.scene)
-                dll_wrapper.set_int("dlss_quality", int(props.dlss_quality))
+                dlss, limit = realtime.display_settings(props)
+                dll_wrapper.set_int("dlss_quality", dlss)
                 dll_wrapper.set_int("spp", props.samples_per_pixel)
                 dll_wrapper.set_int("use_wavefront", int(props.use_wavefront))
-                w, h = realtime.display_size(self._last_w, self._last_h, int(props.display_limit))
+                w, h = realtime.display_size(self._last_w, self._last_h, limit)
                 # Blender can replace the RenderEngine while switching shading.
                 # Never access RNA or an engine instance on the worker thread.
                 result = {"size": (w, h), "ok": False}
@@ -2078,6 +2083,18 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                 dll_wrapper.set_int("reset_history", 1)
                 _ignis_frame_index = 0
             spp, bounces = realtime.sampling(props, moving)
+            display_signature = (
+                spp, bounces, props.restir_di, props.saturation, props.surface_gi_history,
+                _vs.exposure, _vs.gamma, _vs.view_transform, _vs.look, _ignis_cm_lut_signature,
+                *(cam.get(key) for key in ("dof_aperture", "dof_focus_dist", "dof_blades",
+                                          "dof_rotation", "dof_ratio")),
+            )
+            still = _motion.accumulate(
+                props.stabilize_reflections and props.debug_view == '0',
+                cut or reset_gi or _ignis_frame_index == 0,
+                display_signature, moving)
+            dll_wrapper.set_int("moving_history", int(moving))
+            dll_wrapper.set_int("still_frames", still)
             dll_wrapper.set_int("spp", spp)
             dll_wrapper.set_int("max_bounces", bounces)
 
@@ -2127,9 +2144,14 @@ class IgnisRenderEngine(bpy.types.RenderEngine):
                 pixel_count = rw * rh
                 if _ignis_byte_buffer is None or len(_ignis_byte_buffer) != pixel_count:
                     _ignis_byte_buffer = np.empty((pixel_count, 4), dtype=np.uint8)
-                ok = dll_wrapper.readback(_ignis_byte_buffer.ctypes.data, _ignis_byte_buffer.nbytes)
+                # The native copy packs the 0x3f exponent directly into
+                # alpha, avoiding an extra strided pass over the entire frame.
+                dll_wrapper.set_int("packed_readback", 1)
+                try:
+                    ok = dll_wrapper.readback(_ignis_byte_buffer.ctypes.data, _ignis_byte_buffer.nbytes)
+                finally:
+                    dll_wrapper.set_int("packed_readback", 0)
                 if ok:
-                    _ignis_byte_buffer[:, 3] = 0x3f
                     pixels = _ignis_byte_buffer.view(np.float32).ravel()
                     gpu_buf = gpu.types.Buffer('FLOAT', pixel_count, pixels)
                     _ignis_gpu_texture = gpu.types.GPUTexture((rw, rh), format='R32F', data=gpu_buf)

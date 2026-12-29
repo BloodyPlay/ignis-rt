@@ -10,10 +10,14 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
-def run(blender, package, backend, gi=False, output=None):
-    script = Path(__file__).resolve().with_name("probe_gi.py" if gi else "benchmark_viewport.py")
-    if output is not None and (not gi or output.exists()):
-        raise ValueError("Choose a new results directory and pass --gi")
+def run(blender, package, backend, gi=False, output=None, *, walls=False):
+    if gi and walls:
+        raise ValueError("Choose either --gi or --walls")
+    probe = gi or walls
+    script_name = "probe_walls.py" if walls else "probe_gi.py" if gi else "benchmark_viewport.py"
+    script = Path(__file__).resolve().with_name(script_name)
+    if output is not None and (not probe or output.exists()):
+        raise ValueError("Choose a new results directory and pass --gi or --walls")
     with TemporaryDirectory(prefix="ignis-benchmark-") as folder:
         root = Path(folder)
         env = os.environ.copy()
@@ -24,7 +28,7 @@ def run(blender, package, backend, gi=False, output=None):
             directory.mkdir()
             env[f"BLENDER_USER_{key}"] = str(directory)
         env.update(TEMP=folder, TMP=folder)
-        if gi:
+        if probe:
             env.update(GI_WORK_DIR=folder, GI_SOURCE=package.name, GI_OPTIONS="{}")
         with ZipFile(package) as archive:
             if "ignis_rt/blender_manifest.toml" not in archive.namelist():
@@ -37,14 +41,16 @@ def run(blender, package, backend, gi=False, output=None):
             "--python-exit-code", "17", "--python", str(script),
         ]
         subprocess.run(command, env=env, cwd=folder, check=True, timeout=300)
-        if gi:
+        if probe:
             summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
             print(json.dumps(summary, indent=2))
             if output is not None:
                 output.mkdir(parents=True)
                 for path in [root / "summary.json", root / "probe.csv", *root.glob("*.png")]:
                     shutil.copyfile(path, output / path.name)
-            if not summary["indirect_verified"] or not summary["surface_gi"]:
+            if walls and not summary["pass"]:
+                raise RuntimeError("Failed wall isolation or a lighting control. See the probe summary.")
+            if gi and (not summary["indirect_verified"] or not summary["surface_gi"]):
                 raise RuntimeError("Failed the shadow color test or Surface GI was unavailable")
 
 
@@ -53,7 +59,9 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("--blender", default="blender", help="Path to blender.exe or command on PATH")
     parser.add_argument("--backend", choices=("vulkan", "opengl"), default="vulkan")
-    parser.add_argument("--gi", action="store_true", help="Measure the response to a moving light")
-    parser.add_argument("--output", type=Path, help="New directory for --gi captures and measurements")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--gi", action="store_true", help="Measure the response to a moving light")
+    modes.add_argument("--walls", action="store_true", help="Check direct and indirect light through a 6 mm wall")
+    parser.add_argument("--output", type=Path, help="New directory for --gi or --walls captures and measurements")
     args = parser.parse_args()
-    run(args.blender, args.package, args.backend, args.gi, args.output)
+    run(args.blender, args.package, args.backend, args.gi, args.output, walls=args.walls)

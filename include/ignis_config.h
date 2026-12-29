@@ -154,6 +154,8 @@ struct PathTracerConfig {
     int   surfaceGIHistory   = 8;
     float surfaceGISize      = 0.12f;
     bool  indirectOnly       = false;
+    int   stillFrames        = 0;      // Requested history length, 0 disables accumulation
+    bool  movingHistory      = false;  // Reproject the previous frame using motion vectors
 };
 
 } // namespace acpt

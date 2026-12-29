@@ -47,18 +47,17 @@ public:
     // CPU readback: copy rendered image to CPU buffer (RGBA8, row-major)
     bool ReadbackPixels(void* outData, uint32_t bufferSize);
 
-    // Record image→buffer copy into an existing command buffer (no separate submit)
-    // submitFence = the fence that will be signaled when this command buffer completes
-    void RecordReadbackCopy(VkCommandBuffer cmd, VkFence submitFence = VK_NULL_HANDLE);
-
-    // Copy from completed readback buffer to outData (waits on fence if needed)
-    bool CopyReadbackResult(void* outData, uint32_t bufferSize, VkDevice device = VK_NULL_HANDLE);
+    // Publish a staging slot only after the submit fence has signaled.
+    bool RecordReadbackCopy(VkCommandBuffer cmd);
+    void CompleteReadback();
+    bool CopyReadbackResult(void* outData, uint32_t bufferSize, bool packed = false);
 
     uint32_t GetWidth() const { return width_; }
     uint32_t GetHeight() const { return height_; }
 
 private:
     bool EnsureReadbackBuffer();
+    void DestroyReadbackBuffers();
 
     Context* context_ = nullptr;
     uint32_t width_ = 0;
@@ -78,9 +77,8 @@ private:
     VkBuffer readbackBuffer_[2] = {};
     VkDeviceMemory readbackMemory_[2] = {};
     void* readbackMapped_[2] = {};
-    VkFence readbackFence_[2] = {};   // fence protecting each buffer's GPU copy
     uint32_t readbackWriteIdx_ = 0;   // index being written THIS frame
-    bool readbackFirstFrame_ = true;  // skip read on first frame
+    bool readbackReady_ = false;
 
     PFN_vkGetMemoryWin32HandleKHR vkGetMemoryWin32HandleKHR_ = nullptr;
 

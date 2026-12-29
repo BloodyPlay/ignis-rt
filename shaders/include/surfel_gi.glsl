@@ -18,7 +18,7 @@ uint giMix(uint v) {
 
 // Dither the grid lookup across frames. Keeping surface orientation, material
 // and instance in the key limits cross-wall and cross-object light leaks.
-uint64_t giKey(vec3 P, vec3 N, uint instance, uint material, uint seed) {
+uint64_t giKey(vec3 P, vec3 N, uint instance, uint material, uint seed, out vec3 anchor) {
     float base = max(cam.sharcSceneScale, 0.01);
     float dist = distance(P, cam.viewInverse[3].xyz);
     float level = floor(log2(max(1.0, dist / (base * 96.0))));
@@ -28,14 +28,25 @@ uint64_t giKey(vec3 P, vec3 N, uint instance, uint material, uint seed) {
     // Tangential jitter smooths cell boundaries without alternating layers
     // on a flat floor at e.g. z == 0.
     jitter -= N * dot(N, jitter);
-    uvec3 cell = uvec3(ivec3(floor(P / cellSize + jitter * 0.8)));
+    ivec3 cellCoord = ivec3(floor(P / cellSize + jitter * 0.8));
+    uvec3 cell = uvec3(cellCoord);
     uvec3 n = uvec3(clamp(round(N * 7.0) + 7.0, vec3(0), vec3(14)));
+    // Every sample sharing a key must test exactly the same world point,
+    // including samples on a single floor mesh split by a thin partition.
+    anchor = (vec3(cellCoord) + 0.5 + (vec3(n) - 7.0) * (0.65 / 7.0)) * cellSize;
     uint orientation = n.x | (n.y << 4) | (n.z << 8) | (uint(level) << 12);
     uint a = giMix(cell.x * 0x8da6b343u ^ cell.y * 0xd8163841u ^ cell.z * 0xcb1ab31fu);
     uint b = giMix(instance * 0x9e3779b9u ^ material * 0x7f4a7c15u ^ orientation);
     uint lo = giMix(a ^ b);
     uint hi = giMix(cell.x + 3329u * cell.y + 17431u * cell.z + 7573u * b);
     return (uint64_t(hi) << 32) | uint64_t(lo | 1u);
+}
+
+// Offset along the facing triangle normal, never a perturbed shading normal.
+// The previous fixed 2 mm offset could start rays behind a nearby wall.
+float surfaceBias(vec3 P) {
+    vec3 a = abs(P);
+    return max(0.00001, max(a.x, max(a.y, a.z)) * 0.000001);
 }
 
 // A small fixed bucket bounds work when full. Keep searching past an empty
@@ -52,6 +63,24 @@ uint giAcquire(uint64_t key, uint capacity) {
     if (vacant == GI_INVALID) return GI_INVALID;
     uint64_t old = atomicCompSwap(_surfelHashEntries.keys[vacant], uint64_t(0), key);
     return (old == uint64_t(0) || old == key) ? vacant : GI_INVALID;
+}
+
+uint giVisibleSlot(vec3 P, vec3 N, vec3 Ng, uint instance, uint material, uint seed, uint capacity) {
+    vec3 anchor;
+    uint64_t key = giKey(P, N, instance, material, seed, anchor);
+    vec3 from = P + Ng * surfaceBias(P);
+    vec3 segment = anchor - from;
+    if (dot(segment, Ng) <= 0.0) return GI_INVALID;
+    // Traversal in segment coordinates (t = 1 at the anchor). Even a
+    // transparent occluder conservatively falls back to actual path tracing.
+    rayQueryEXT check;
+    rayQueryInitializeEXT(check, topLevelAS,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        0xff, from, 0.0, segment, 1.0);
+    while (rayQueryProceedEXT(check)) {}
+    if (rayQueryGetIntersectionTypeEXT(check, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return GI_INVALID;
+    return giAcquire(key, capacity);
 }
 
 vec4 giRead(uint slot, uint capacity) {

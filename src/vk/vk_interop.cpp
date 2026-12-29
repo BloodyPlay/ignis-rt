@@ -1,6 +1,9 @@
 #include "vk_interop.h"
 #include "vk_context.h"
 #include "../../include/ignis_log.h"
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace acpt {
 namespace vk {
@@ -244,13 +247,10 @@ bool Interop::ImportD3D11Texture(HANDLE ntHandle, uint32_t width, uint32_t heigh
     return true;
 }
 
-void Interop::Shutdown() {
-    // Clean up GL interop first (GL objects reference the VK memory)
-    ShutdownGL();
-
-    VkDevice device = context_ ? context_->GetDevice() : VK_NULL_HANDLE;
-    if (device == VK_NULL_HANDLE) return;
-
+void Interop::DestroyReadbackBuffers() {
+    VkDevice device = context_->GetDevice();
+    readbackReady_ = false;
+    readbackWriteIdx_ = 0;
     for (int i = 0; i < 2; i++) {
         if (readbackMapped_[i] && readbackMemory_[i] != VK_NULL_HANDLE) {
             vkUnmapMemory(device, readbackMemory_[i]);
@@ -265,6 +265,15 @@ void Interop::Shutdown() {
             readbackMemory_[i] = VK_NULL_HANDLE;
         }
     }
+}
+
+void Interop::Shutdown() {
+    // Clean up GL interop first (GL objects reference the VK memory)
+    ShutdownGL();
+
+    VkDevice device = context_ ? context_->GetDevice() : VK_NULL_HANDLE;
+    if (device == VK_NULL_HANDLE) return;
+    DestroyReadbackBuffers();
 
     for (int i = 0; i < 2; i++) {
         if (sharedImageView_[i] != VK_NULL_HANDLE) {
@@ -290,10 +299,11 @@ void Interop::Shutdown() {
 }
 
 bool Interop::EnsureReadbackBuffer() {
-    if (readbackBuffer_[0] != VK_NULL_HANDLE) return true;
+    if (readbackMapped_[0] && readbackMapped_[1]) return true;
 
     VkDevice device = context_->GetDevice();
-    uint32_t imageSize = width_ * height_ * 4;
+    const VkDeviceSize imageSize = VkDeviceSize(width_) * height_ * 4;
+    if (!imageSize || imageSize > UINT32_MAX) return false;
 
     // The first host-visible heap may be write-combined. Reading that heap
     // back to Blender costs much more than reading cached system memory.
@@ -306,8 +316,10 @@ bool Interop::EnsureReadbackBuffer() {
         bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-        if (vkCreateBuffer(device, &bufInfo, nullptr, &readbackBuffer_[i]) != VK_SUCCESS)
+        if (vkCreateBuffer(device, &bufInfo, nullptr, &readbackBuffer_[i]) != VK_SUCCESS) {
+            readbackBuffer_[i] = VK_NULL_HANDLE;
             return false;
+        }
 
         VkMemoryRequirements memReqs;
         vkGetBufferMemoryRequirements(device, readbackBuffer_[i], &memReqs);
@@ -315,39 +327,39 @@ bool Interop::EnsureReadbackBuffer() {
         VkMemoryAllocateInfo allocInfo{};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocInfo.allocationSize = memReqs.size;
-        allocInfo.memoryTypeIndex = context_->FindMemoryType(memReqs.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        constexpr auto desired = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        allocInfo.memoryTypeIndex = UINT32_MAX;
+        constexpr auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         for (uint32_t t = 0; t < memory.memoryTypeCount; ++t) {
-            if ((memReqs.memoryTypeBits & (1u << t)) &&
-                (memory.memoryTypes[t].propertyFlags & desired) == desired) {
-                allocInfo.memoryTypeIndex = t;
-                break;
-            }
+            const auto flags = memory.memoryTypes[t].propertyFlags;
+            if (!(memReqs.memoryTypeBits & (1u << t)) || (flags & required) != required) continue;
+            allocInfo.memoryTypeIndex = t;
+            if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) break;
         }
 
-        if (vkAllocateMemory(device, &allocInfo, nullptr, &readbackMemory_[i]) != VK_SUCCESS) {
-            vkDestroyBuffer(device, readbackBuffer_[i], nullptr);
-            readbackBuffer_[i] = VK_NULL_HANDLE;
+        if (allocInfo.memoryTypeIndex == UINT32_MAX ||
+            vkAllocateMemory(device, &allocInfo, nullptr, &readbackMemory_[i]) != VK_SUCCESS) {
+            readbackMemory_[i] = VK_NULL_HANDLE;
             return false;
         }
-        vkBindBufferMemory(device, readbackBuffer_[i], readbackMemory_[i], 0);
+        if (vkBindBufferMemory(device, readbackBuffer_[i], readbackMemory_[i], 0) != VK_SUCCESS)
+            return false;
 
         if (vkMapMemory(device, readbackMemory_[i], 0, imageSize, 0, &readbackMapped_[i]) != VK_SUCCESS) {
             readbackMapped_[i] = nullptr;
             return false;
         }
-        // Zero-fill so first-frame readback doesn't show garbage
-        memset(readbackMapped_[i], 0, imageSize);
     }
 
     return true;
 }
 
-void Interop::RecordReadbackCopy(VkCommandBuffer cmd, VkFence submitFence) {
-    if (!EnsureReadbackBuffer()) return;
+bool Interop::RecordReadbackCopy(VkCommandBuffer cmd) {
+    readbackReady_ = false;
+    if (!EnsureReadbackBuffer()) {
+        DestroyReadbackBuffers();
+        return false;
+    }
 
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -359,11 +371,12 @@ void Interop::RecordReadbackCopy(VkCommandBuffer cmd, VkFence submitFence) {
     barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     barrier.subresourceRange.levelCount = 1;
     barrier.subresourceRange.layerCount = 1;
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
     vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &barrier);
 
@@ -380,37 +393,57 @@ void Interop::RecordReadbackCopy(VkCommandBuffer cmd, VkFence submitFence) {
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 
+    // Coherent memory does not need invalidation, but the GPU transfer must
+    // be made visible to the host before the submit fence signals.
+    VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.buffer = readbackBuffer_[readbackWriteIdx_];
+    toHost.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 0, nullptr, 0, nullptr, 1, &barrier);
-
-    // Track which fence protects this buffer
-    readbackFence_[readbackWriteIdx_] = submitFence;
-
-    // Swap for next frame
-    readbackWriteIdx_ = 1 - readbackWriteIdx_;
-    readbackFirstFrame_ = false;
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &toHost, 1, &barrier);
+    return true;
 }
 
-bool Interop::CopyReadbackResult(void* outData, uint32_t bufferSize, VkDevice device) {
-    if (readbackFirstFrame_) {
-        Log(L"[VK Interop] CopyReadback: firstFrame=true\n");
-        return false;
-    }
-    if (!outData) return false;
+void Interop::CompleteReadback() {
+    readbackWriteIdx_ = 1 - readbackWriteIdx_;
+    readbackReady_ = true;
+}
 
-    // RecordReadbackCopy already advanced the write index. Use the frame
-    // that just completed so Vulkan Blender does not display a stale frame.
+// Blender uploads these bytes as R32F. Replacing the high byte with 0x3f
+// keeps every RGB bit pattern finite, including white. Never alter staging.
+static void CopyPackedRGB(void* outData, const void* mapped, size_t bytes) {
+    auto* dst = static_cast<uint8_t*>(outData);
+    const auto* src = static_cast<const uint8_t*>(mapped);
+    size_t i = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+    const __m128i rgb = _mm_set1_epi32(0x00ffffff);
+    const __m128i alpha = _mm_set1_epi32(0x3f000000);
+    for (; i + 16 <= bytes; i += 16) {
+        const __m128i pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm_or_si128(_mm_and_si128(pixels, rgb), alpha));
+    }
+#endif
+    for (; i < bytes; i += 4) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = 0x3f;
+    }
+}
+
+bool Interop::CopyReadbackResult(void* outData, uint32_t bufferSize, bool packed) {
+    if (!readbackReady_ || !outData) return false;
     uint32_t readIdx = 1 - readbackWriteIdx_;
     if (!readbackMapped_[readIdx]) {
         Log(L"[VK Interop] CopyReadback: mapped[%u]=null\n", readIdx);
         return false;
-    }
-
-    // Wait for the fence that protects this buffer's GPU copy
-    if (device != VK_NULL_HANDLE && readbackFence_[readIdx] != VK_NULL_HANDLE) {
-        vkWaitForFences(device, 1, &readbackFence_[readIdx], VK_TRUE, UINT64_MAX);
     }
 
     uint32_t imageSize = width_ * height_ * 4;
@@ -419,7 +452,8 @@ bool Interop::CopyReadbackResult(void* outData, uint32_t bufferSize, VkDevice de
             bufferSize, imageSize, width_, height_);
         return false;
     }
-    memcpy(outData, readbackMapped_[readIdx], imageSize);
+    if (packed) CopyPackedRGB(outData, readbackMapped_[readIdx], imageSize);
+    else memcpy(outData, readbackMapped_[readIdx], imageSize);
     return true;
 }
 
@@ -430,9 +464,10 @@ bool Interop::ReadbackPixels(void* outData, uint32_t bufferSize) {
 
     // Fallback: separate command buffer (legacy path)
     VkCommandBuffer cmd = context_->BeginSingleTimeCommands();
-    RecordReadbackCopy(cmd);
+    const bool copied = RecordReadbackCopy(cmd);
     context_->EndSingleTimeCommands(cmd);
-
+    if (!copied) return false;
+    CompleteReadback();
     return CopyReadbackResult(outData, bufferSize);
 }
 
@@ -452,7 +487,7 @@ void Interop::TransitionForRTWrite(VkCommandBuffer cmd) {
 
     vkCmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
@@ -467,11 +502,12 @@ void Interop::TransitionForExternalRead(VkCommandBuffer cmd) {
     barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     barrier.subresourceRange.levelCount = 1;
     barrier.subresourceRange.layerCount = 1;
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
     vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &barrier);
 }

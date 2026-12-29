@@ -3,6 +3,17 @@
 import math
 
 
+TARGET_EDGE = 896
+TARGET_DLSS = 2  # Performance
+
+
+def display_settings(props):
+    """Keep the original scene settings intact while the 60 FPS profile is on."""
+    if getattr(props, 'target_60', False):
+        return TARGET_DLSS, TARGET_EDGE
+    return int(props.dlss_quality), int(props.display_limit)
+
+
 def display_size(width, height, limit):
     """Fit the display budget to the viewport without upscaling small regions."""
     scale = min(1.0, limit / max(width, height)) if limit else 1.0
@@ -38,6 +49,19 @@ class Motion:
         self.gi_state = None
         self.lights = None
         self.sun = None
+        self.still_frames = 0
+        self.last_display = None
+
+    def accumulate(self, enabled, changed, signature, moving=False):
+        """Bound moving history to the reprojected previous image."""
+        if not enabled or changed or self.last_display != signature:
+            self.still_frames = 0
+        elif moving:
+            self.still_frames = min(2, self.still_frames + 1)
+        else:
+            self.still_frames = min(250, self.still_frames + 1)
+        self.last_display = signature
+        return self.still_frames
 
     def relight(self, now, props, world, lighting, geometry, lights, sun):
         """Invalidate surface lighting independently from DLSS camera history."""
@@ -82,6 +106,6 @@ class Motion:
 
 
 def sampling(props, moving):
-    if props.interactive and moving:
+    if getattr(props, 'target_60', False) or (props.interactive and moving):
         return 1, 2
     return props.samples_per_pixel, props.max_bounces

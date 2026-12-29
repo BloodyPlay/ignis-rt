@@ -26,6 +26,8 @@ namespace acpt {
 
 static acpt::vk::Renderer* g_renderer = nullptr;
 static std::recursive_mutex g_rendererMutex;  // protects g_renderer from concurrent access
+// Only the viewport caller needs its RGB bytes packed into a finite R32F texel.
+static thread_local bool s_packedReadback = false;
 static HWND g_hiddenWindow = nullptr;
 static bool g_hiddenWindowClassRegistered = false;
 static std::string g_basePath;  // shader/resource root directory
@@ -643,10 +645,12 @@ IGNIS_API void ignis_render_frame(void) {
 }
 
 IGNIS_API bool ignis_readback(void* outPixels, uint32_t bufferSize) {
-    return g_renderer ? g_renderer->ReadbackPixels(outPixels, bufferSize) : false;
+    std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
+    return g_renderer && g_renderer->ReadbackPixels(outPixels, bufferSize, s_packedReadback);
 }
 
 IGNIS_API bool ignis_readback_float(float* outPixels, uint32_t pixelCount) {
+    std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
     if (!g_renderer || !outPixels || pixelCount == 0) return false;
     uint32_t byteSize = pixelCount * 4;
     // Read RGBA8 into a temp stack/heap buffer, then convert to float in-place
@@ -750,6 +754,9 @@ IGNIS_API void ignis_set_int(const char* key, int value) {
     else if (strcmp(key, "nrd_history_fix_frames") == 0) cfg->nrdHistoryFixFrameNum = (value < 0 ? 0 : (value > 6 ? 6 : value));
     else if (strcmp(key, "max_bounces") == 0)       cfg->maxBounces = (value < 1 ? 1 : (value > 8 ? 8 : value));
     else if (strcmp(key, "spp") == 0)              cfg->samplesPerPixel = (value < 1 ? 1 : (value > 128 ? 128 : value));
+    else if (strcmp(key, "packed_readback") == 0)  s_packedReadback = value != 0;
+    else if (strcmp(key, "still_frames") == 0)     cfg->stillFrames = value < 0 ? 0 : (value > 250 ? 250 : value);
+    else if (strcmp(key, "moving_history") == 0)   cfg->movingHistory = value != 0;
     else if (strcmp(key, "shader_mode") == 0)       cfg->shaderMode = value;
     else if (strcmp(key, "use_wavefront") == 0)    cfg->useWavefront = (value != 0);
     else if (strcmp(key, "hybrid_rasterization") == 0) cfg->hybridRasterization = (value != 0);
@@ -790,6 +797,10 @@ IGNIS_API int ignis_get_int(const char* key) {
     if (strcmp(key, "dlss_rr_enabled") == 0)   return cfg->dlssRREnabled ? 1 : 0;
     if (strcmp(key, "nrd_enabled") == 0)       return cfg->nrdEnabled ? 1 : 0;
     if (strcmp(key, "max_bounces") == 0)       return cfg->maxBounces;
+    if (strcmp(key, "spp") == 0)               return cfg->samplesPerPixel;
+    if (strcmp(key, "packed_readback") == 0)   return s_packedReadback ? 1 : 0;
+    if (strcmp(key, "still_frames") == 0)      return cfg->stillFrames;
+    if (strcmp(key, "moving_history") == 0)    return cfg->movingHistory ? 1 : 0;
     if (strcmp(key, "debug_view") == 0)        return cfg->debugView;
     if (strcmp(key, "shader_mode") == 0)       return cfg->shaderMode;
     if (strcmp(key, "use_wavefront") == 0)    return cfg->useWavefront ? 1 : 0;
@@ -808,7 +819,7 @@ IGNIS_API int ignis_get_int(const char* key) {
 IGNIS_API float ignis_get_float(const char* key) {
     if (key && strcmp(key, "surface_gi_size") == 0) return acpt::g_config.surfaceGISize;
     if (!key || !g_renderer) return 0.0f;
-    // GPU stage timings: 0=HybridRaster, 1=RTTrace, 2=HairContour, 3=Denoise, 4=Composite, 5=Tonemap, 6=Total
+    // GPU stage timings in milliseconds from the last completed submission.
     if (strcmp(key, "gpu_time_hybrid") == 0)       return g_renderer->GetGpuStageMs(0);
     if (strcmp(key, "gpu_time_rt") == 0)           return g_renderer->GetGpuStageMs(1);
     if (strcmp(key, "gpu_time_hair") == 0)         return g_renderer->GetGpuStageMs(2);
@@ -816,6 +827,8 @@ IGNIS_API float ignis_get_float(const char* key) {
     if (strcmp(key, "gpu_time_composite") == 0)    return g_renderer->GetGpuStageMs(4);
     if (strcmp(key, "gpu_time_tonemap") == 0)      return g_renderer->GetGpuStageMs(5);
     if (strcmp(key, "gpu_time_total") == 0)        return g_renderer->GetGpuStageMs(6);
+    if (strcmp(key, "gpu_time_readback") == 0)     return g_renderer->GetGpuStageMs(7);
+    if (strcmp(key, "gpu_time_surface_gi") == 0)   return g_renderer->GetGpuStageMs(8);
     return 0.0f;
 }
 

@@ -83,7 +83,7 @@ public:
 
     // Interop
     HANDLE GetInteropNTHandle() const;
-    bool ReadbackPixels(void* outData, uint32_t bufferSize);
+    bool ReadbackPixels(void* outData, uint32_t bufferSize, bool packed = false);
     bool ReadbackHDRPixelsFloat(float* outData, uint32_t pixelCount);
     void SetDirectInterop(bool enabled) { useDirectInterop_ = enabled; }
     bool ImportD3D11Texture(HANDLE ntHandle, uint32_t width, uint32_t height);
@@ -106,7 +106,7 @@ public:
     uint32_t GetRenderWidth() const { return width_; }
     uint32_t GetRenderHeight() const { return height_; }
     float GetComputedExposure() const { return computedExposure_; }
-    void ResetFrameIndex() { frameIndex_ = 0; }
+    void ResetFrameIndex() { frameIndex_ = 0; tonemapHistoryFrames_ = 0; }
     int GetActualDLSSQuality() const;
 
     Context* GetContext() const { return context_; }
@@ -220,6 +220,13 @@ private:
     VkDescriptorSet tonemapDescSet_ = VK_NULL_HANDLE;
     VkSampler tonemapSampler_ = VK_NULL_HANDLE;
     bool tonemapReady_ = false;
+    // Two display-resolution uvec2 planes. A dummy binding has zero dimensions.
+    VkBuffer tonemapHistory_ = VK_NULL_HANDLE;
+    VkDeviceMemory tonemapHistoryMemory_ = VK_NULL_HANDLE;
+    uint32_t tonemapHistoryWidth_ = 0, tonemapHistoryHeight_ = 0;
+    uint32_t tonemapHistoryFrames_ = 0;
+    bool CreateTonemapHistory();
+    void DestroyTonemapHistory();
     // AgX 3D LUT
     VkImage agxLutImage_ = VK_NULL_HANDLE;
     VkDeviceMemory agxLutMemory_ = VK_NULL_HANDLE;
@@ -332,23 +339,21 @@ private:
     void ShutdownHairContour();
 
     // GPU timestamp profiling
-    // Slots: 0=start, 1=after hybrid raster, 2=after RT dispatch, 3=after hair contour,
-    //        4=after denoise, 5=after composite, 6=after tonemap, 7=frame end
     VkQueryPool timestampQueryPool_ = VK_NULL_HANDLE;
-    static constexpr uint32_t TS_COUNT = 8;
-    enum TSSlot { TS_START=0, TS_HYBRID=1, TS_RT=2, TS_HAIR=3, TS_DENOISE=4, TS_COMPOSITE=5, TS_TONEMAP=6, TS_END=7 };
-    float gpuStageMs_[8] = {};  // per-stage durations (computed from consecutive timestamps)
+    enum TSSlot { TS_START, TS_HYBRID, TS_RT, TS_SURFACE_GI, TS_HAIR, TS_DENOISE,
+                  TS_COMPOSITE, TS_TONEMAP, TS_END, TS_COUNT };
+    float gpuStageMs_[TS_COUNT] = {};
     float timestampPeriod_ = 0.0f;
     bool timestampReady_ = false;
-    uint8_t tsWritten_ = 0;    // bitmask of slots written this frame
+    uint32_t tsWritten_ = 0;    // bitmask of slots written this frame
     void InitTimestampQueries();
     void ShutdownTimestampQueries();
     void ReadbackTimestamps();
     void WriteTimestamp(VkCommandBuffer cmd, uint32_t slot);
     void FillMissingTimestamps(VkCommandBuffer cmd);
 public:
-    // stage: 0=HybridRaster, 1=RTTrace, 2=HairContour, 3=Denoise, 4=Composite, 5=Tonemap, 6=Total
-    float GetGpuStageMs(int stage) const { return (stage >= 0 && stage < 7) ? gpuStageMs_[stage] : 0.0f; }
+    // Preserve stage indices 0..6. Readback and Surface GI are 7 and 8.
+    float GetGpuStageMs(int stage) const { return (stage >= 0 && stage < TS_COUNT) ? gpuStageMs_[stage] : 0.0f; }
 private:
 
     // ImGui overlay

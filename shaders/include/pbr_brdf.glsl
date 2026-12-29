@@ -47,8 +47,9 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
 
 // GGX Normal Distribution Function
 float GGX_D(float NdotH, float alpha) {
-    float a2 = alpha * alpha;
-    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float a2 = max(alpha * alpha, 1e-8);
+    float c = clamp(NdotH, 0.0, 1.0);
+    float denom = (1.0 - c * c) + c * c * a2;
     return a2 / (PI * denom * denom);
 }
 

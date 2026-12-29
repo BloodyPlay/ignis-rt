@@ -2,15 +2,21 @@
   <img src="icons/ignis_logo.png" width="280" alt="Ignis RT">
 </p>
 
-# Ignis RT Real-Time 0.3.0
+# Ignis RT Real-Time 0.4.0
 
 This Blender viewport fork builds on [Ignis RT 0.2.1 by kalexis1994](https://github.com/kalexis1994/ignis-rt/tree/0.2.1). It uses Vulkan ray tracing and NVIDIA DLSS Ray Reconstruction. You can navigate, move objects and edit the lighting directly in the 3D Viewport.
 
 **Быстрый запуск**
 
-В окне 3D-вида нажмите **F3** и выберите **Ignis RT Real-Time**. При первом запуске дождитесь компиляции шейдера. Параметры качества находятся в **Render Properties → Real-Time Viewport**. Для финального рендера F12 переключитесь на Cycles или EEVEE.
+В окне 3D-вида нажмите **F3** и выберите **Ignis RT 60 FPS** для быстрого просмотра или **Ignis RT Real-Time** для запуска с текущими настройками сцены. Чтобы вернуться к ручным настройкам качества, отключите **Target 60 FPS**. При первом запуске дождитесь компиляции шейдера. Параметры качества находятся в **Render Properties → Real-Time Viewport**. Для финального рендера F12 переключитесь на Cycles или EEVEE.
 
 В **Render Properties → Global Illumination** включён динамический непрямой свет. Параметр **Indirect Only** показывает отражения и свет, который пришёл после первого попадания луча в поверхность. Для проверки подвигайте лампу рядом с цветной стеной и посмотрите, как меняется оттенок тени на полу.
+
+## Frame rate and reflections
+
+- **F3 → Ignis RT 60 FPS** enables **Target 60 FPS** for this scene. The profile uses DLSS Performance, a maximum output edge of 896 pixels, one sample per pixel and two base bounces. It preserves the saved manual settings and the current GI switch. These settings also apply while stationary.
+- The display fills the viewport. For example, a 1270 × 815 region uses a 448 × 287 tracing grid, a reconstructed 896 × 574 image and a final scale to fit. Fine detail can look softer. Actual frame rate depends on geometry, lighting, GPU load and Blender's playback timing.
+- **Stabilize Reflections** is on by default. Ray Reconstruction receives material albedos, roughness, normals and specular hit distance. After reconstruction the renderer uses motion vectors to sample the previous image during navigation. While stationary, the history weight increases over 48 frames. Large local differences reduce the weight. Turn this option off to compare frames or diagnose ghosting.
 
 ## Dynamic global illumination
 
@@ -21,13 +27,15 @@ In **Final** view, primary diffuse rays and glossy reflections trace against the
 - **History Frames** limits smoothing in the compute resolve. Slow local light changes use at most two frames of smoothing. Abrupt light changes reset both diffuse and denoiser history. Geometry and material edits invalidate the surface cache.
 - **Indirect Only** hides the sky and direct lighting from the first surface while preserving secondary paths and DLSS reconstruction. Use Final view to access this mode.
 
-This is an independent Vulkan implementation. The cache is approximate and may soften fine contact lighting or leak across nearby parts of a mesh. It does not import Unreal Engine or use Lumen's surface cards.
+Before reading or updating a cell, the shader traces a short segment to a shared point above the cell. An obstruction blocks reuse and the renderer traces the indirect path locally. This prevents a continuous floor from sharing cached light across a partition in the wall test below.
+
+This independent Vulkan implementation uses an approximate cache. Small gaps, intersecting geometry and fine contact detail can still produce artifacts. It does not import Unreal Engine or use Lumen's surface cards.
 
 ## What changed in this fork
 
 - Both the Vulkan and OpenGL display backends in Blender are supported. OpenGL can share the rendered texture directly. Vulkan uses a cached host transfer and a small display shader.
 - The renderer starts at the viewport size with a configurable longest edge. Small windows no longer render at a forced 1920-pixel width.
-- Navigation, edits and playback use one sample and a two-bounce base budget. After 0.25 seconds at rest, the saved quality settings return. Ordinary camera movement preserves temporal history.
+- With interactive sampling enabled and Target 60 FPS off, navigation, edits and playback use one sample and a two-bounce base budget. After 0.25 seconds at rest, the saved quality settings return. Ordinary camera movement preserves temporal history.
 - Unchanged lights stay on the GPU. Editing a lamp no longer re-exports all materials. Material edits reuse the existing texture table when its bindings are unchanged.
 - Mesh edits read the complete evaluated geometry. GPU resources and temporary meshes are released on reload.
 - A validated Vulkan pipeline cache is stored next to the log. The first launch after a driver change can take longer.
@@ -94,14 +102,14 @@ The default DLSS preset is Balanced. Frame rate depends on GPU load, screen size
 
 ## Building from Source
 
-The Windows packaging path uses Python 3.11+, an x64 MSVC developer shell, CMake, Vulkan SDK and [NVIDIA DLSS v310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3). Place its headers under `vendor/ngx_sdk/include/ngx/` and `nvsdk_ngx_d.lib` under `vendor/ngx_sdk/lib/`. Get [the upstream ZIP](https://github.com/kalexis1994/ignis-rt/releases/download/0.2.1/ignis_rt_0.2.1.zip) for unchanged compiled shaders, icons and NVIDIA runtimes. Build the two modified shaders from source with the same revision as the DLL.
+The Windows packaging path uses Python 3.11+, an x64 MSVC developer shell, CMake, Vulkan SDK and [NVIDIA DLSS v310.5.3](https://github.com/NVIDIA/DLSS/tree/v310.5.3). Place its headers under `vendor/ngx_sdk/include/ngx/` and `nvsdk_ngx_d.lib` under `vendor/ngx_sdk/lib/`. Get [the upstream ZIP](https://github.com/kalexis1994/ignis-rt/releases/download/0.2.1/ignis_rt_0.2.1.zip) for unchanged compiled shaders, icons and NVIDIA runtimes. Build the three viewport shaders from source with the same revision as the DLL.
 
 ```powershell
 cmake -S . -B build -DIGNIS_USE_DLSS=ON -DIGNIS_USE_NRD=OFF "-DIGNIS_NGX_ROOT=$PWD/vendor/ngx_sdk" -DVulkan_GLSLANG_VALIDATOR_EXECUTABLE:BOOL=OFF
 cmake --build build --config Release --target ignis_rt
 python tools/build_shaders.py build/viewport-shaders
-python tools/package_addon.py ignis_rt_0.2.1.zip build/Release/ignis_rt.dll ignis_rt_realtime_0.3.0.zip --shaders build/viewport-shaders
-blender --factory-startup --command extension validate ignis_rt_realtime_0.3.0.zip
+python tools/package_addon.py ignis_rt_0.2.1.zip build/Release/ignis_rt.dll ignis_rt_realtime_0.4.0.zip --shaders build/viewport-shaders
+blender --factory-startup --command extension validate ignis_rt_realtime_0.4.0.zip
 ```
 
 The packager verifies the upstream archive's SHA-256, checks the DLL exports and shader source digests, includes the fork's Python code and reopens the ZIP to check all files. If using a single-configuration CMake generator, use the actual path to the Release DLL.
@@ -115,7 +123,7 @@ blender -b --factory-startup --python-exit-code 1 --python-expr "import unittest
 The benchmark runs the packaged add-on in a temporary Blender profile with its own extension directory. It creates a test scene, measures the time between completed viewport renders, prints the results and exits. Pass `--blender "C:\path\to\blender.exe"` if Blender is outside PATH. The first run includes shader compilation before the measurement.
 
 ```powershell
-python tools/run_benchmark.py ignis_rt_realtime_0.3.0.zip
+python tools/run_benchmark.py ignis_rt_realtime_0.4.0.zip
 ```
 
 ### Verify bounced light in the viewport
@@ -123,14 +131,22 @@ python tools/run_benchmark.py ignis_rt_realtime_0.3.0.zip
 The GI test creates a white lamp, red and blue walls, and a canopy. It samples a small area of shadow below the canopy. With primary visibility alone, that area should be black. Moving the lamp between the two walls must change the dominant color in shadow. Switching it off must return the patch to black. The command writes framebuffer captures, display-referred RGB samples and a JSON summary into a new directory.
 
 ```powershell
-python tools/run_benchmark.py ignis_rt_realtime_0.3.0.zip --gi --output gi-results
+python tools/run_benchmark.py ignis_rt_realtime_0.4.0.zip --gi --output gi-results
 ```
 
 The timing starts when the script moves the lamp. The response is the first of two consecutive frames reaching the specified fraction of the color change, projected onto the line between settled RGB means. This is a local patch measurement. The separate FPS measurement omits pixel readback.
 
+### Check for light through a wall
+
+Two closed chambers share a continuous floor and a 6 mm partition inside a 12 cm cache cell. The probe samples both sides with direct lighting, uncached indirect lighting, cached indirect lighting and combined lighting, then swaps the light to the opposite chamber. It also checks that the illuminated side stays bright. The reported ratios use display RGB values averaged over ten frames.
+
+```powershell
+python tools/run_benchmark.py ignis_rt_realtime_0.4.0.zip --walls --output wall-results
+```
+
 ### Deploy to Blender
 
-Install the validated ZIP from disk so the Python extension, DLL and two rebuilt SPIR-V modules stay together. If using the developer deployment utility, keep the same SPIR-V files as the matching DLL. Mixing binaries from different versions can disable GI.
+Install the validated ZIP from disk so the Python extension, DLL and three rebuilt SPIR-V modules stay together. If using the developer deployment utility, keep the same SPIR-V files as the matching DLL. Mixing binaries from different versions can disable GI.
 
 ## Project Structure
 
@@ -150,7 +166,7 @@ ignis-rt/
 - Viewport only. A single native renderer is shared between Blender views.
 - Changing texture bindings or the material table can require a staged scene reload. For stale edits, use **Advanced → Reload Scene**.
 - The first shader compilation and the first shutdown can take tens of seconds. The driver cache is reused when compatible.
-- Specular reflections can shimmer during camera motion (converges when static)
+- Fast camera motion and newly visible surfaces can still produce shimmer. The motion of a reflected object can differ from the motion of the reflecting surface.
 - No volumetrics (fog, SSS) yet
 - No procedural textures on GPU (Noise, Voronoi — use constant color fallback)
 - DLAA mode may show noise (RR works best with upscaling)

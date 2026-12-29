@@ -6,13 +6,52 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, set = 0) uniform sampler2D hdrInput;        // DLSS HDR output (RGBA16F, display res)
 layout(binding = 1, set = 0) writeonly uniform image2D ldrOutput; // Interop (RGBA8, display res)
 layout(binding = 2, set = 0) uniform sampler3D agxLut;           // AgX 3D LUT (57³, from Blender OCIO)
+layout(binding = 3, set = 0, std430) buffer DisplayHistory { uvec2 pixels[]; } history;
+layout(binding = 4, set = 0, rgba16f) uniform readonly image2D motionInput;
 
 layout(push_constant) uniform TonemapParams {
     uint tonemapMode;   // 0=AgX, 1=ACES, 2=Reinhard, 3=Hable, 4=Neutral, 5=Runtime Blender LUT, 7=Standard sRGB exact
     float exposure;
     float saturation;
     float contrast;
+    uint stillFrames;
+    uint moving;
+    uint parity;
 } push;
+
+vec3 historyRGB(ivec2 p, ivec2 dims, uint base) {
+    p = clamp(p, ivec2(0), dims - 1);
+    uvec2 bits = history.pixels[base + uint(p.y * dims.x + p.x)];
+    return vec3(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y).x);
+}
+
+// Trace the last displayed position using unjittered surface motion. The
+// buffer halves are disjoint, so neighboring invocations cannot race.
+vec3 reproject(vec3 current, vec2 uv, ivec2 dims, uint base) {
+    ivec2 mvDims = imageSize(motionInput);
+    ivec2 src = min(ivec2(uv * vec2(mvDims)), mvDims - 1);
+    vec2 mv = imageLoad(motionInput, src).xy;
+    vec2 prevUV = uv + mv;
+    if (any(isnan(prevUV)) || any(lessThanEqual(prevUV, vec2(0.0))) ||
+        any(greaterThanEqual(prevUV, vec2(1.0)))) return current;
+    float speed = length(mv * vec2(dims));
+    if (speed >= 12.0) return current;
+    vec2 samplePos = prevUV * vec2(dims) - 0.5;
+    ivec2 p = ivec2(floor(samplePos));
+    vec2 f = fract(samplePos);
+    vec3 last = mix(
+        mix(historyRGB(p, dims, base), historyRGB(p + ivec2(1,0), dims, base), f.x),
+        mix(historyRGB(p + ivec2(0,1), dims, base), historyRGB(p + ivec2(1), dims, base), f.x),
+        f.y);
+    // Surface motion is only an approximation for reflected objects. Reject
+    // discontinuities and bound the contribution at rapidly changing edges.
+    vec3 diff = last - current;
+    vec3 a = abs(diff);
+    float delta = max(a.x, max(a.y, a.z));
+    float trust = (1.0 - smoothstep(0.075, 0.31, delta)) *
+                  (1.0 - smoothstep(1.5, 12.0, speed));
+    return current + clamp(diff, vec3(-0.115), vec3(0.115)) * (0.67 * trust);
+}
 
 // --- Tonemap curves (same as nrd_composite.comp) ---
 
@@ -150,6 +189,27 @@ void main() {
     if (push.contrast > 0.01) {
         vec3 curved = ldr * ldr * (3.0 - 2.0 * ldr);
         ldr = mix(ldr, curved, push.contrast);
+    }
+
+    // Start fresh at cuts and scene edits. Use only a short reprojected
+    // history in motion and a longer stationary average when settled.
+    if (push.stillFrames > 0u) {
+        uint count = uint(dims.x * dims.y);
+        uint idx = uint(pixel.y * dims.x + pixel.x);
+        uint base = (1u - push.parity) * count;
+        if (push.stillFrames > 1u && push.moving != 0u) {
+            ldr = reproject(ldr, uv, dims, base);
+        } else if (push.stillFrames > 1u) {
+            vec3 previous = historyRGB(pixel, dims, base);
+            vec3 change = abs(ldr - previous);
+            float delta = max(change.r, max(change.g, change.b));
+            float weight = 1.0 / float(min(push.stillFrames, 48u));
+            // A large local change should not leave a persistent ghost.
+            weight = max(weight, smoothstep(0.12, 0.35, delta));
+            ldr = mix(previous, ldr, weight);
+        }
+        history.pixels[push.parity * count + idx] =
+            uvec2(packHalf2x16(ldr.rg), packHalf2x16(vec2(ldr.b, 0)));
     }
 
     // IGN dithering (spatial-only, low amplitude — denoiser-friendly)

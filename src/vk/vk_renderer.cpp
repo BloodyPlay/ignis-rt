@@ -13,6 +13,8 @@
 #include "vk_check.h"
 #include "nrd_vulkan_integration.h"
 #include "nirc_integration.h"
+#include <algorithm>
+#include <cstddef>
 #include <vector>
 #include <fstream>
 #include <filesystem>
@@ -42,6 +44,18 @@ namespace acpt {
 namespace vk {
 
 namespace {
+struct TonemapPushConstants {
+    uint32_t mode;
+    float exposure, saturation, contrast;
+    uint32_t stillFrames;
+    uint32_t moving;
+    uint32_t parity;
+};
+static_assert(sizeof(TonemapPushConstants) == 28 &&
+              offsetof(TonemapPushConstants, stillFrames) == 16 &&
+              offsetof(TonemapPushConstants, moving) == 20 &&
+              offsetof(TonemapPushConstants, parity) == 24);
+
 bool ResolveTonemapLutPath(std::string& outPath, uint64_t& outStamp)
 {
     const char* lutCandidates[] = {
@@ -1301,6 +1315,10 @@ bool Renderer::IsSurfaceGIActive() const {
 }
 
 void Renderer::RenderFrameRT() {
+    // A skipped or failed submission must never leave history marked current.
+    const uint32_t previousStillFrames = tonemapHistoryFrames_;
+    tonemapHistoryFrames_ = 0;
+    uint32_t outputStillFrames = 0;
     if (!rtReady_ || !rtPipeline_ || !interop_) {
         Log(L"[VK Renderer] RenderFrameRT SKIPPED: rtReady=%d rtPipeline=%p interop=%p\n",
             (int)rtReady_, (void*)rtPipeline_, (void*)interop_);
@@ -1311,9 +1329,7 @@ void Renderer::RenderFrameRT() {
     VkDevice device = context_->GetDevice();
     VkCommandBuffer cmd = commandBuffers_[currentFrame_];
 
-    // The previous submission finished before handing its image to OpenGL.
     if (!timestampReady_) InitTimestampQueries();
-    if (timestampReady_ && frameIndex_ > 0) ReadbackTimestamps();
 
     if (tonemapReady_ && (frameIndex_ % 300) == 0) {
         ReloadAgXLutIfChanged();  // filesystem stat every ~10s, not every 2s
@@ -1327,9 +1343,10 @@ void Renderer::RenderFrameRT() {
     if (!VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo))) return;
 
     // Reset timestamp queries for this frame
-    if (timestampReady_)
+    if (timestampReady_) {
         vkCmdResetQueryPool(cmd, timestampQueryPool_, 0, TS_COUNT);
         tsWritten_ = 0;
+    }
 
     // Check debug view mode early (needed for DLSS bypass)
     PathTracerConfig* rtCfgEarly = VK_GetConfig();
@@ -1465,6 +1482,7 @@ void Renderer::RenderFrameRT() {
         vkCmdDispatch(cmd, groups, 1, 1);
         cacheBarrier(computeStage, VK_ACCESS_SHADER_WRITE_BIT, rtStage | computeStage, shaderRW);
     }
+    WriteTimestamp(cmd, TS_SURFACE_GI);
 
     // Hair contour detection: screen-space edge detection on hairV buffer
     if (hairContourReady_ && rtPipeline_ && rtPipeline_->HasGBuffers()) {
@@ -1537,7 +1555,7 @@ void Renderer::RenderFrameRT() {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemapPipeline_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                 tonemapPipelineLayout_, 0, 1, &tonemapDescSet_, 0, nullptr);
-            struct { uint32_t mode; float exposure, saturation, contrast; } tp;
+            TonemapPushConstants tp{};
             tp.mode = static_cast<uint32_t>(wfCfg2->ptTonemapMode);
             tp.exposure = wfCfg2->ptAutoExposure ? computedExposure_ : wfCfg2->ptExposure;
             tp.saturation = wfCfg2->ptSaturation;
@@ -1610,13 +1628,14 @@ void Renderer::RenderFrameRT() {
         WriteTimestamp(cmd, TS_DENOISE);
         WriteTimestamp(cmd, TS_COMPOSITE);  // RR path has no separate composite
 
-        // Barrier: RR writes → tonemap reads
+        // Make raygen motion vectors, RR output and the previous tonemap
+        // history visible before reading one plane and writing the other.
         VkMemoryBarrier rrBarrier{};
         rrBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         rrBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rrBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        rrBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &rrBarrier, 0, nullptr, 0, nullptr);
 
@@ -1628,11 +1647,23 @@ void Renderer::RenderFrameRT() {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                 tonemapPipelineLayout_, 0, 1, &tonemapDescSet_, 0, nullptr);
 
-            struct { uint32_t mode; float exposure, saturation, contrast; } tonemapPush;
+            TonemapPushConstants tonemapPush{};
             tonemapPush.mode = static_cast<uint32_t>(cfg->ptTonemapMode);
             tonemapPush.exposure = cfg->ptAutoExposure ? computedExposure_ : cfg->ptExposure;
             tonemapPush.saturation = cfg->ptSaturation;
             tonemapPush.contrast = cfg->ptContrast;
+            tonemapPush.parity = frameIndex_ & 1u;
+            if (cfg->debugView == 0 && cfg->stillFrames > 0 && !clearSurfaceGI &&
+                (!cfg->movingHistory || rtPipeline_->GetMotionVectorsView()) &&
+                tonemapHistoryWidth_ == width_ && tonemapHistoryHeight_ == height_ &&
+                interop_->GetWidth() == width_ && interop_->GetHeight() == height_) {
+                // Frame 1 overwrites every pixel. Only consecutive successful
+                // RR submissions may read it, even if the caller skips values.
+                outputStillFrames = std::min({static_cast<uint32_t>(cfg->stillFrames),
+                                              frameIndex_, 250u, previousStillFrames + 1u});
+                tonemapPush.stillFrames = outputStillFrames;
+                tonemapPush.moving = cfg->movingHistory && outputStillFrames > 0 ? 1u : 0u;
+            }
             vkCmdPushConstants(cmd, tonemapPipelineLayout_,
                 VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tonemapPush), &tonemapPush);
 
@@ -1862,7 +1893,7 @@ void Renderer::RenderFrameRT() {
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                         tonemapPipelineLayout_, 0, 1, &tonemapDescSet_, 0, nullptr);
 
-                    struct { uint32_t mode; float exposure, saturation, contrast; } tonemapPush;
+                    TonemapPushConstants tonemapPush{};
                     tonemapPush.mode = static_cast<uint32_t>(cfg->ptTonemapMode);
                     tonemapPush.exposure = cfg->ptAutoExposure ? computedExposure_ : cfg->ptExposure;
                     tonemapPush.saturation = cfg->ptSaturation;
@@ -1917,20 +1948,21 @@ void Renderer::RenderFrameRT() {
         nirc_->Infer(cmd, queryCount);
     }
 
-    // Fill any unwritten timestamp slots (skipped stages → current time → 0ms delta).
-    FillMissingTimestamps(cmd);
-
     // 4. ImGui overlay (renders on top of final output)
     if (imguiReady_) {
         RenderImGuiOverlay(cmd);
     }
 
     // 5. Readback
+    FillMissingTimestamps(cmd);
+    WriteTimestamp(cmd, TS_TONEMAP);
+    bool readbackRecorded = false;
     if (!useDirectInterop_) {
-        interop_->RecordReadbackCopy(cmd, inFlightFences_[currentFrame_]);
+        readbackRecorded = interop_->RecordReadbackCopy(cmd);
     } else {
         interop_->TransitionForExternalRead(cmd);
     }
+    WriteTimestamp(cmd, TS_END);
 
     if (!VK_CHECK(vkEndCommandBuffer(cmd))) return;
 
@@ -1954,6 +1986,9 @@ void Renderer::RenderFrameRT() {
     // entire queue, before rebinding descriptors or changing shared buffers
     // (camera, lights, materials) for the next Blender redraw.
     if (!VK_CHECK(vkWaitForFences(device, 1, &ready, VK_TRUE, UINT64_MAX))) return;
+    tonemapHistoryFrames_ = outputStillFrames;
+    if (readbackRecorded) interop_->CompleteReadback();
+    ReadbackTimestamps();
     if (clearSurfaceGI) g_config.surfaceGIReset = false;
 
     // After rendering, current transforms become previous for the next frame.
@@ -1986,11 +2021,9 @@ HANDLE Renderer::GetInteropNTHandle() const {
     return interop_ ? interop_->GetNTHandle() : nullptr;
 }
 
-bool Renderer::ReadbackPixels(void* outData, uint32_t bufferSize) {
-    // Fast path: readback was already recorded in RenderFrameRT command buffer
-    // After vkQueueWaitIdle, just copy from persistent mapped memory
-    VkDevice device = context_ ? context_->GetDevice() : VK_NULL_HANDLE;
-    return interop_ ? interop_->CopyReadbackResult(outData, bufferSize, device) : false;
+bool Renderer::ReadbackPixels(void* outData, uint32_t bufferSize, bool packed) {
+    // RenderFrameRT already waited on the submit fence before publishing this slot.
+    return interop_ && interop_->CopyReadbackResult(outData, bufferSize, packed);
 }
 
 bool Renderer::ReadbackHDRPixelsFloat(float* outData, uint32_t pixelCount) {
@@ -3146,6 +3179,83 @@ bool Renderer::ReloadAgXLutIfChanged() {
     return true;
 }
 
+void Renderer::DestroyTonemapHistory() {
+    VkDevice device = context_->GetDevice();
+    if (tonemapHistory_) vkDestroyBuffer(device, tonemapHistory_, nullptr);
+    if (tonemapHistoryMemory_) vkFreeMemory(device, tonemapHistoryMemory_, nullptr);
+    tonemapHistory_ = VK_NULL_HANDLE;
+    tonemapHistoryMemory_ = VK_NULL_HANDLE;
+    tonemapHistoryWidth_ = tonemapHistoryHeight_ = tonemapHistoryFrames_ = 0;
+}
+
+bool Renderer::CreateTonemapHistory() {
+    VkDevice device = context_->GetDevice();
+    DestroyTonemapHistory();
+    VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceProperties(context_->GetPhysicalDevice(), &props);
+    vkGetPhysicalDeviceMemoryProperties(context_->GetPhysicalDevice(), &memory);
+
+    auto allocate = [&](VkDeviceSize bytes, bool dummy) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = bytes;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        if (vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device, buffer, &req);
+        for (uint32_t t = 0; t < memory.memoryTypeCount; ++t) {
+            if (!(req.memoryTypeBits & (1u << t))) continue;
+            const auto flags = memory.memoryTypes[t].propertyFlags;
+            if (flags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) continue;
+            if (!dummy && !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+            VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            alloc.allocationSize = req.size;
+            alloc.memoryTypeIndex = t;
+            VkDeviceMemory allocation = VK_NULL_HANDLE;
+            if (vkAllocateMemory(device, &alloc, nullptr, &allocation) != VK_SUCCESS) continue;
+            if (vkBindBufferMemory(device, buffer, allocation, 0) == VK_SUCCESS) {
+                tonemapHistory_ = buffer;
+                tonemapHistoryMemory_ = allocation;
+                return true;
+            }
+            vkFreeMemory(device, allocation, nullptr);
+            break;
+        }
+        vkDestroyBuffer(device, buffer, nullptr);
+        return false;
+    };
+
+    // Reprojection can fetch a neighbor, so never overwrite the plane being read.
+    constexpr VkDeviceSize stride = 2 * 2 * sizeof(uint32_t);
+    const VkDeviceSize pixels = VkDeviceSize(width_) * height_;
+    if (dlssRRActive_ && pixels && pixels <= props.limits.maxStorageBufferRange / stride &&
+        allocate(pixels * stride, false)) {
+        tonemapHistoryWidth_ = width_;
+        tonemapHistoryHeight_ = height_;
+        Log(L"[VK Renderer] Display history available at %ux%u (two planes)\n", width_, height_);
+    } else {
+        if (dlssRRActive_) Log(L"[VK Renderer] Display history unavailable, using unfiltered RR\n");
+        // The shader statically uses binding 3 even when stillFrames is zero.
+        if (!allocate(stride, true)) {
+            Log(L"[VK Renderer] Cannot allocate tonemap fallback descriptor buffer\n");
+            return false;
+        }
+    }
+
+    // Unlike the interop output, this descriptor is constant across frames.
+    VkDescriptorBufferInfo historyInfo{tonemapHistory_, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = tonemapDescSet_;
+    write.dstBinding = 3;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &historyInfo;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    return true;
+}
+
 bool Renderer::CreateTonemapPipeline() {
     VkDevice device = context_->GetDevice();
 
@@ -3168,8 +3278,8 @@ bool Renderer::CreateTonemapPipeline() {
     }
 
     // Descriptor set layout: binding 0 = sampler (HDR input), binding 1 = storage image (LDR output),
-    // binding 2 = 3D LUT sampler (AgX color grading)
-    VkDescriptorSetLayoutBinding bindings[3] = {};
+    // binding 2 = 3D LUT sampler (AgX color grading), 3 = display history, 4 = motion vectors
+    VkDescriptorSetLayoutBinding bindings[5] = {};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[0].descriptorCount = 1;
@@ -3182,20 +3292,27 @@ bool Renderer::CreateTonemapPipeline() {
     bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[2].descriptorCount = 1;
     bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[4].binding = 4;
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[4].descriptorCount = 1;
+    bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 3;
+    layoutInfo.bindingCount = 5;
     layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &tonemapDescSetLayout_) != VK_SUCCESS) {
         return false;
     }
 
-    // Push constant: tonemapMode (uint) + exposure (float) + saturation (float) + contrast (float) = 16 bytes
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushRange.offset = 0;
-    pushRange.size = 4 * sizeof(uint32_t);
+    pushRange.size = sizeof(TonemapPushConstants);
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -3251,12 +3368,13 @@ bool Renderer::CreateTonemapPipeline() {
     // Descriptor pool
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},  // HDR input + AgX LUT
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},           // LDR output and motion vectors
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
     };
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 2;
+    poolInfo.poolSizeCount = 3;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &tonemapDescPool_) != VK_SUCCESS) {
         return false;
@@ -3269,6 +3387,10 @@ bool Renderer::CreateTonemapPipeline() {
     allocInfo.descriptorSetCount = 1;
     allocInfo.pSetLayouts = &tonemapDescSetLayout_;
     if (vkAllocateDescriptorSets(device, &allocInfo, &tonemapDescSet_) != VK_SUCCESS) {
+        return false;
+    }
+    if (!CreateTonemapHistory()) {
+        ShutdownTonemap();
         return false;
     }
 
@@ -3299,7 +3421,15 @@ void Renderer::UpdateTonemapDescriptors() {
     lutInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     lutInfo.sampler = agxLutSampler_ ? agxLutSampler_ : tonemapSampler_;
 
-    VkWriteDescriptorSet writes[3] = {};
+    // Refresh on each dispatch because G-buffer views change on resize. The
+    // HDR input is also RGBA16F with STORAGE usage and serves as a valid
+    // unused descriptor when motion vectors aren't available.
+    VkDescriptorImageInfo motionInfo{};
+    motionInfo.imageView = rtPipeline_ ? rtPipeline_->GetMotionVectorsView() : VK_NULL_HANDLE;
+    if (!motionInfo.imageView) motionInfo.imageView = dlssHdrOutputView_;
+    motionInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet writes[4] = {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = tonemapDescSet_;
     writes[0].dstBinding = 0;
@@ -3316,12 +3446,19 @@ void Renderer::UpdateTonemapDescriptors() {
 
     writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[2].dstSet = tonemapDescSet_;
-    writes[2].dstBinding = 2;
+    writes[2].dstBinding = 4;
     writes[2].descriptorCount = 1;
-    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[2].pImageInfo = &lutInfo;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &motionInfo;
 
-    vkUpdateDescriptorSets(device, agxLutView_ ? 3u : 2u, writes, 0, nullptr);
+    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[3].dstSet = tonemapDescSet_;
+    writes[3].dstBinding = 2;
+    writes[3].descriptorCount = 1;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[3].pImageInfo = &lutInfo;
+
+    vkUpdateDescriptorSets(device, agxLutView_ ? 4u : 3u, writes, 0, nullptr);
 }
 
 void Renderer::ShutdownTonemap() {
@@ -3331,6 +3468,8 @@ void Renderer::ShutdownTonemap() {
     if (tonemapPipeline_) { vkDestroyPipeline(device, tonemapPipeline_, nullptr); tonemapPipeline_ = VK_NULL_HANDLE; }
     if (tonemapPipelineLayout_) { vkDestroyPipelineLayout(device, tonemapPipelineLayout_, nullptr); tonemapPipelineLayout_ = VK_NULL_HANDLE; }
     if (tonemapDescPool_) { vkDestroyDescriptorPool(device, tonemapDescPool_, nullptr); tonemapDescPool_ = VK_NULL_HANDLE; }
+    tonemapDescSet_ = VK_NULL_HANDLE;
+    DestroyTonemapHistory();
     if (tonemapDescSetLayout_) { vkDestroyDescriptorSetLayout(device, tonemapDescSetLayout_, nullptr); tonemapDescSetLayout_ = VK_NULL_HANDLE; }
     if (tonemapSampler_) { vkDestroySampler(device, tonemapSampler_, nullptr); tonemapSampler_ = VK_NULL_HANDLE; }
     DestroyAgXLut();
@@ -4209,33 +4348,32 @@ void Renderer::WriteTimestamp(VkCommandBuffer cmd, uint32_t slot) {
 
 void Renderer::FillMissingTimestamps(VkCommandBuffer cmd) {
     if (!timestampReady_) return;
-    for (uint32_t i = 0; i < TS_COUNT; i++) {
-        if (!(tsWritten_ & (1u << i)))
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampQueryPool_, i);
-    }
+    // Populate skipped rendering stages before measuring the readback copy.
+    for (uint32_t i = 0; i < TS_TONEMAP; i++) WriteTimestamp(cmd, i);
 }
 
 void Renderer::ReadbackTimestamps() {
     if (!timestampReady_ || !timestampQueryPool_) return;
     uint64_t ts[TS_COUNT] = {};
-    // WAIT_BIT is safe here — fence wait already completed, so results are ready.
+    // The submission fence has already completed. Never block on an unavailable query.
     VkResult r = vkGetQueryPoolResults(context_->GetDevice(), timestampQueryPool_,
         0, TS_COUNT, sizeof(ts), ts, sizeof(uint64_t),
-        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        VK_QUERY_RESULT_64_BIT);
     if (r != VK_SUCCESS) return;
 
     float nsToMs = timestampPeriod_ / 1e6f;
     auto delta = [&](int a, int b) -> float {
         return (ts[b] >= ts[a]) ? (float)(ts[b] - ts[a]) * nsToMs : 0.0f;
     };
-    // 0=HybridRaster, 1=RTTrace, 2=HairContour, 3=Denoise, 4=Composite, 5=Tonemap, 6=Total
     gpuStageMs_[0] = delta(TS_START, TS_HYBRID);     // Hybrid Raster
     gpuStageMs_[1] = delta(TS_HYBRID, TS_RT);         // RT Trace
-    gpuStageMs_[2] = delta(TS_RT, TS_HAIR);           // Hair Contour
+    gpuStageMs_[2] = delta(TS_SURFACE_GI, TS_HAIR);   // Hair Contour
     gpuStageMs_[3] = delta(TS_HAIR, TS_DENOISE);      // Denoise (NRD/DLSS RR)
     gpuStageMs_[4] = delta(TS_DENOISE, TS_COMPOSITE); // Composite
     gpuStageMs_[5] = delta(TS_COMPOSITE, TS_TONEMAP);  // Tonemap/DLSS SR
-    gpuStageMs_[6] = delta(TS_START, TS_TONEMAP);      // Total
+    gpuStageMs_[6] = delta(TS_START, TS_END);           // Total, including transfer
+    gpuStageMs_[7] = useDirectInterop_ ? 0.0f : delta(TS_TONEMAP, TS_END);
+    gpuStageMs_[8] = delta(TS_RT, TS_SURFACE_GI);       // Surface GI resolve
 }
 
 void Renderer::Shutdown() {

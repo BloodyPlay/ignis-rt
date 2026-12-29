@@ -1045,6 +1045,9 @@ void main() {
     float primaryRoughness = 1.0;
     float primaryViewZ = 1e7;
     vec3 primaryAlbedo = vec3(0.0);
+    vec3 primaryF0 = vec3(0.04);
+    vec3 primaryDiffuse = vec3(0.0);
+    bool secondarySpecular = false;
     vec3 primaryWorldPos = vec3(0.0);
     float primaryHitDist = 0.0;
     float secondaryHitDist = 0.0;  // bounce 1 hit distance (for denoiser)
@@ -1057,7 +1060,6 @@ void main() {
     float primaryPenumbra = 65504.0;
     float primaryNdotL = 0.0;
     float primaryHairV = 2.0;  // sentinel: 2.0 = not hair, [-1,1] = hair cylinder position
-    bool captureSpecularMV = false;
     vec2 specularMV = vec2(0.0);
     vec3 savedRayOrigin = (cam.viewInverse * vec4(0, 0, 0, 1)).xyz;
     vec3 savedRayDir = vec3(0, 0, -1);  // updated by first sample
@@ -1171,7 +1173,6 @@ void main() {
 
     // Specular motion vectors: capture reflected object MV at bounce 1
     bool captureSpecularMV = false;
-    vec2 specularMV = vec2(0.0);
 
     float exposure = cam.ptParams0.x;
     float giIntensity = cam.ptParams0.y;
@@ -1275,7 +1276,7 @@ void main() {
         if (!hybridHit) {
             if (!skipTrace) {
                 rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT,
-                                      0xFF, rayOrigin, MIN_HIT_DIST, rayDir, 10000.0);
+                                      0xFF, rayOrigin, bounce == 0 ? MIN_HIT_DIST : 0.0, rayDir, 10000.0);
                 while (rayQueryProceedEXT(rq)) {}
             }
 
@@ -1332,7 +1333,8 @@ void main() {
         vec3 n1 = vec3(normals.n[i1*3+0], normals.n[i1*3+1], normals.n[i1*3+2]);
         vec3 n2 = vec3(normals.n[i2*3+0], normals.n[i2*3+1], normals.n[i2*3+2]);
         vec3 localN = normalize(n0 * bary.x + n1 * bary.y + n2 * bary.z);
-        vec3 worldN = normalize(mat3(objToWorld) * localN);
+        mat3 invLinear = mat3(rayQueryGetIntersectionWorldToObjectEXT(rq, true));
+        vec3 worldN = normalize(transpose(invLinear) * localN);
 
         // Shadow terminator fix: only correct normals that cross below the geometric plane.
         // Positive NdotNg = valid (even at grazing angles). Negative = below surface = fix.
@@ -2000,7 +2002,8 @@ void main() {
         bool isHairSurface = (geo.bitangentBufferAddress != 0u);
         if (isHairSurface) shaderCost += 5u;  // hair BSDF + cylinder shading
         // Hair: large shadow bias plus same-strand skip prevents ribbon-on-ribbon shadows.
-        float shadowBias = isHairSurface ? 0.1 : 0.002;
+        float shadowBias = isHairSurface ? 0.1 : surfaceBias(worldPos);
+        vec3 shadowStart = worldPos + (isHairSurface ? N : gN) * shadowBias;
         float hairSelfShadowSkipDist = isHairSurface ? 0.12 : 0.0;
         bool frontFace = dot(gN, -rayDir) >= 0.0;
         if (!frontFace) {
@@ -2290,6 +2293,10 @@ void main() {
             primaryNormal = N;
             primaryRoughness = pbrHit.roughness;
             primaryAlbedo = pbrHit.baseColor;
+            float iorDelta = (pbrHit.ior - 1.0) / max(pbrHit.ior + 1.0, 0.001);
+            vec3 dielectric = vec3(iorDelta * iorDelta * 2.0 * pbrHit.specularLevel);
+            primaryF0 = clamp(mix(dielectric, primaryAlbedo, pbrHit.metallic), vec3(0), vec3(1));
+            primaryDiffuse = primaryAlbedo * (1.0 - pbrHit.metallic) * (1.0 - pbrHit.transmission);
             primaryWorldPos = pbrHit.worldPos;
             primaryHitDist = hitT;
             primaryLocalPos = localPos;
@@ -2306,10 +2313,11 @@ void main() {
         // ---- Capture secondary hit distance (bounce 1, for denoiser) ----
         if (bounce == 1 && sampleIdx == 0) {
             secondaryHitDist = hitT;
+            secondarySpecular = !isDiffusePath;
         }
 
         // ---- Capture specular motion vector (bounce 1 hit of reflected object) ----
-        if (bounce == 1 && captureSpecularMV) {
+        if (!rrModeGlobal && bounce == 1 && sampleIdx == 0 && captureSpecularMV) {
             captureSpecularMV = false;
             // Compute MV of the reflected hit point
             uint rBase = uint(instanceId) * 3u;
@@ -2404,7 +2412,7 @@ void main() {
             float NdotL = isHairSurface
                 ? (isHairHit ? evalHairCylinderFalloff(N, sunDir) : length(cross(hairSmoothT, sunDir)))
                 : dot(N, sunDir);
-            if (NdotL > 0.0) {
+            if (NdotL > 0.0 && (isHairSurface || dot(gN, sunDir) > 0.0)) {
                 // Shadow ray with soft penumbra (sun angular radius)
                 // Blue noise + Halton temporal sequence for stable penumbra convergence
                 vec3 shadowDir = sunDir;
@@ -2423,8 +2431,8 @@ void main() {
                     // sunTangent/sunBitangent precomputed above bounce loop
                     shadowDir = normalize(sunDir + sunTangent * (cos(diskAngle) * diskR) + sunBitangent * (sin(diskAngle) * diskR));
                 }
-                vec3 shadowOrigin = pbrHit.worldPos + N * shadowBias;
-                bool inShadow = false;
+                vec3 shadowOrigin = shadowStart;
+                bool inShadow = true;
                 vec3 shadowFilter = vec3(1.0);
                 float shadowHitDist = 65504.0;
                 for (int shadowSkip = 0; shadowSkip < sunShadowSkipMax; shadowSkip++) {
@@ -2436,6 +2444,7 @@ void main() {
 
                     if (rayQueryGetIntersectionTypeEXT(shadowRQ, true)
                         == gl_RayQueryCommittedIntersectionNoneEXT) {
+                        inShadow = false;
                         break; // No hit — not in shadow
                     }
 
@@ -2469,7 +2478,7 @@ void main() {
                             shadowFilter *= evaluateVolumeShadowTransmittance(sMat, shadowOrigin, shadowDir, sHitT,
                                 rayQueryGetIntersectionInstanceIdEXT(shadowRQ, true));
                         }
-                        shadowOrigin += shadowDir * (sHitT + 0.004);
+                        shadowOrigin += shadowDir * (sHitT + shadowBias);
                         continue;
                     }
 
@@ -2503,7 +2512,7 @@ void main() {
                     }
 
                     // Skip through — restart from behind this hit with accumulated tint.
-                    shadowOrigin += shadowDir * (sHitT + 0.002);
+                    shadowOrigin += shadowDir * (sHitT + shadowBias);
                 }
 
                 // Compute direct light contribution (ALWAYS, regardless of shadow)
@@ -2567,7 +2576,7 @@ void main() {
         bool restirDone = false;
         // ReSTIR DI: reservoir-based light sampling (opt-in via UI toggle)
         // Better for scenes with many lights (16+), may cause splotches with few lights
-        bool restirEnabled = (cam.lightPad2 & 2u) != 0u;  // bit 1 of lightPad2
+        bool restirEnabled = debugViewEarly < 2u && (cam.lightPad2 & 2u) != 0u;  // bit 1 of lightPad2
         if (restirEnabled && !skipLocalNEE && bounce == 0 && cam.lightCount > 0u && !isHairSurface && !primaryThroughSpecularFast) {
             DIReservoir reservoir = emptyDIReservoir();
             vec3 V = -rayDir;
@@ -2757,21 +2766,22 @@ void main() {
                 vec4 fDirSizeX = cam.lights[finalLi * 4u + 2u];
                 vec4 fTanSizeY = cam.lights[finalLi * 4u + 3u];
 
-                vec3 fToLight = fPosRange.xyz - pbrHit.worldPos;
+                vec3 fToLight = fPosRange.xyz - shadowStart;
                 float fDist = length(fToLight);
                 vec3 fL = fToLight / max(fDist, 0.001);
 
                 // Shadow ray
-                vec3 fShadowOrigin = pbrHit.worldPos + N * shadowBias;
-                bool fInShadow = false;
+                vec3 fShadowOrigin = shadowStart;
+                bool fInShadow = true;
                 vec3 fShadowFilter = vec3(1.0);
                 for (int fShadowSkip = 0; fShadowSkip < 4; fShadowSkip++) {
                     rayQueryEXT fShadowRQ;
                     rayQueryInitializeEXT(fShadowRQ, topLevelAS, gl_RayFlagsOpaqueEXT,
-                        0xFF, fShadowOrigin, 0.0, fL, fDist - 0.004);
+                        0xFF, fShadowOrigin, 0.0, fL, max(0.0, dot(fPosRange.xyz - fShadowOrigin, fL) - surfaceBias(fPosRange.xyz)));
                     while (rayQueryProceedEXT(fShadowRQ)) {}
                     if (rayQueryGetIntersectionTypeEXT(fShadowRQ, true)
                         == gl_RayQueryCommittedIntersectionNoneEXT) {
+                        fInShadow = false;
                         break;
                     }
                     uint fCustIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(fShadowRQ, true);
@@ -2801,7 +2811,7 @@ void main() {
                             fShadowFilter *= evaluateVolumeShadowTransmittance(fMat, fShadowOrigin, fL, fHitT,
                                 rayQueryGetIntersectionInstanceIdEXT(fShadowRQ, true));
                         }
-                        fShadowOrigin += fL * (fHitT + 0.004);
+                        fShadowOrigin += fL * (fHitT + shadowBias);
                         continue;
                     }
 
@@ -2828,10 +2838,10 @@ void main() {
                         fInShadow = true;
                         break;
                     }
-                    fShadowOrigin += fL * (fHitT + 0.002);
+                    fShadowOrigin += fL * (fHitT + shadowBias);
                 }
 
-                if (!fInShadow) {
+                if (!fInShadow && dot(gN, fL) > 0.0) {
                     float W = diReservoirWeight(reservoir);
                     float fNdotL = max(dot(N, fL), 0.0);
                     float fFalloff = 1.0 / (fDist * fDist + 0.001);
@@ -2977,8 +2987,9 @@ void main() {
                 jitteredTarget = lightPos + lTangent * (cos(diskAngle) * diskR) + lBitangent * (sin(diskAngle) * diskR);
             }
 
-            vec3 toSample = jitteredTarget - pbrHit.worldPos;
-            float sampleDist = length(toSample);
+            vec3 toSample = jitteredTarget - shadowStart;
+            if (!isHairSurface && dot(gN, toSample) <= 0.0) continue;
+            float sampleDist = max(1e-6, length(toSample));
             vec3 shadowDir = toSample / sampleDist;
             float shadowDist = sampleDist;
 
@@ -2997,17 +3008,18 @@ void main() {
             }
 
             // Shadow ray to jittered target (skip glass surfaces)
-            vec3 ptShadowOrigin = pbrHit.worldPos + N * shadowBias;
-            bool inShadow = false;
+            vec3 ptShadowOrigin = shadowStart;
+            bool inShadow = true;
             vec3 shadowFilter = vec3(1.0);
             for (int ptShadowSkip = 0; ptShadowSkip < 4; ptShadowSkip++) {
                 rayQueryEXT shadowRQ;
                 rayQueryInitializeEXT(shadowRQ, topLevelAS,
                     gl_RayFlagsOpaqueEXT,
-                    0xFF, ptShadowOrigin, 0.0, shadowDir, shadowDist - 0.004);
+                    0xFF, ptShadowOrigin, 0.0, shadowDir, max(0.0, dot(jitteredTarget - ptShadowOrigin, shadowDir) - surfaceBias(jitteredTarget)));
                 while (rayQueryProceedEXT(shadowRQ)) {}
                 if (rayQueryGetIntersectionTypeEXT(shadowRQ, true)
                     == gl_RayQueryCommittedIntersectionNoneEXT) {
+                    inShadow = false;
                     break; // No hit — not in shadow
                 }
                 // Check if hit is glass (transmission flag)
@@ -3038,7 +3050,7 @@ void main() {
                         shadowFilter *= evaluateVolumeShadowTransmittance(ptsMat, ptShadowOrigin, shadowDir, ptsHitT,
                             rayQueryGetIntersectionInstanceIdEXT(shadowRQ, true));
                     }
-                    ptShadowOrigin = ptShadowOrigin + shadowDir * (ptsHitT + 0.004);
+                    ptShadowOrigin = ptShadowOrigin + shadowDir * (ptsHitT + shadowBias);
                     continue;
                 }
 
@@ -3065,7 +3077,7 @@ void main() {
                     inShadow = true;
                     break;
                 }
-                ptShadowOrigin = ptShadowOrigin + shadowDir * (ptsHitT + 0.004);
+                ptShadowOrigin = ptShadowOrigin + shadowDir * (ptsHitT + shadowBias);
             }
 
             // BRDF evaluation: area lights use direction to sampled point,
@@ -3115,26 +3127,27 @@ void main() {
         if (!skipLocalNEE && emissiveTriCount > 0u) {
             EmissiveSample eSample = sampleEmissiveTriangle(emissiveTriCount, rand01(), rand2());
             if (eSample.pdf > 0.0) {
-                vec3 toEmissive = eSample.position - pbrHit.worldPos;
+                vec3 toEmissive = eSample.position - shadowStart;
                 float eDist = length(toEmissive);
                 vec3 eDir = toEmissive / eDist;
                 float eNdotL = dot(N, eDir);
                 // Check emissive surface faces us
                 float eCosTheta = dot(-eDir, eSample.normal);
 
-                if (eNdotL > 0.0 && eCosTheta > 0.0 && eDist > 0.01) {
+                if (eNdotL > 0.0 && eCosTheta > 0.0 && eDist > 0.0001 && (isHairSurface || dot(gN, eDir) > 0.0)) {
                     // Shadow ray to emissive surface (skip glass)
-                    vec3 eShadowOrigin = pbrHit.worldPos + N * shadowBias;
-                    bool eInShadow = false;
+                    vec3 eShadowOrigin = shadowStart;
+                    bool eInShadow = true;
                     vec3 eShadowFilter = vec3(1.0);
                     for (int eShadowSkip = 0; eShadowSkip < 4; eShadowSkip++) {
                         rayQueryEXT eShadowRQ;
                         rayQueryInitializeEXT(eShadowRQ, topLevelAS,
                             gl_RayFlagsOpaqueEXT,
-                            0xFF, eShadowOrigin, 0.0, eDir, eDist - 0.01);
+                            0xFF, eShadowOrigin, 0.0, eDir, max(0.0, dot(eSample.position - eShadowOrigin, eDir) - surfaceBias(eSample.position)));
                         while (rayQueryProceedEXT(eShadowRQ)) {}
                         if (rayQueryGetIntersectionTypeEXT(eShadowRQ, true)
                             == gl_RayQueryCommittedIntersectionNoneEXT) {
+                            eInShadow = false;
                             break;
                         }
                         uint eCustIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(eShadowRQ, true);
@@ -3164,7 +3177,7 @@ void main() {
                                 eShadowFilter *= evaluateVolumeShadowTransmittance(eMat, eShadowOrigin, eDir, eHitT,
                                     rayQueryGetIntersectionInstanceIdEXT(eShadowRQ, true));
                             }
-                            eShadowOrigin = eShadowOrigin + eDir * (eHitT + 0.004);
+                            eShadowOrigin = eShadowOrigin + eDir * (eHitT + shadowBias);
                             continue;
                         }
 
@@ -3190,7 +3203,7 @@ void main() {
                             eInShadow = true;
                             break;
                         }
-                        eShadowOrigin = eShadowOrigin + eDir * (eHitT + 0.004);
+                        eShadowOrigin = eShadowOrigin + eDir * (eHitT + shadowBias);
                     }
 
                     if (!eInShadow) {
@@ -3285,7 +3298,7 @@ void main() {
         if (surfaceGI && bounce >= maxBounces - 1 && !isHairSurface &&
             pbrHit.transmission < 0.01 && pbrHit.metallic < 0.98) {
             uint seed = giMix(giSeed ^ (uint(bounce) * 0xc2b2ae35u));
-            uint slot = giAcquire(giKey(pbrHit.worldPos, N, uint(instanceId), matIdx, seed), giCapacity);
+            uint slot = giVisibleSlot(pbrHit.worldPos, N, gN, uint(instanceId), matIdx, seed, giCapacity);
             vec4 field = giRead(slot, giCapacity);
             float etaTerm = (pbrHit.ior - 1.0) / max(pbrHit.ior + 1.0, 0.001);
             vec3 f0 = mix(vec3(etaTerm * etaTerm * 2.0 * pbrHit.specularLevel),
@@ -3302,8 +3315,9 @@ void main() {
                 vec3 before = isDiffusePath ? diffuseRadiance : specularRadiance;
                 secondaryGI = GIRecord(slot, before, gain);
                 throughput = gain;
-                rayOrigin = pbrHit.worldPos + N * 0.002;
+                rayOrigin = shadowStart;
                 rayDir = sampleCosineHemisphere(rand2(), N);
+                if (dot(rayDir, gN) <= 0.0) break;
                 traceLimit = 3;
                 continue;
             }
@@ -3525,7 +3539,7 @@ void main() {
                           max(1.0 - dielectricF, 0.0) / (1.0 - specProbability);
             if (surfaceGI && bounce == 0 && !primaryThroughSpecularFast &&
                 pbrHit.transmission < 0.01 && pbrHit.metallic < 0.98) {
-                uint slot = giAcquire(giKey(pbrHit.worldPos, N, uint(instanceId), matIdx, giSeed), giCapacity);
+                uint slot = giVisibleSlot(pbrHit.worldPos, N, gN, uint(instanceId), matIdx, giSeed, giCapacity);
                 primaryGI = GIRecord(slot, diffuseRadiance, throughput);
             }
             rayDir = newDir;
@@ -3559,10 +3573,10 @@ void main() {
         // Clamp throughput every bounce to prevent fireflies from specular paths
         throughput = min(throughput, vec3(MAX_RADIANCE));
 
-        // Update ray origin (offset along geometric normal to avoid self-intersection)
-        // Hair DOTS: larger offset to skip past sibling ribbon of same strand
-        float rayOffset = (geo.bitangentBufferAddress != 0u) ? 0.02 : 0.002;
-        rayOrigin = pbrHit.worldPos + N * rayOffset;
+        // Opaque bounces cannot exit below the triangle through a tilted
+        // shading normal. Glass and hair use their own paths above.
+        if (dot(rayDir, gN) <= 0.0) break;
+        rayOrigin = shadowStart;
 
         // NRC: report BRDF PDF for termination heuristic
         float nrcBrdfPdf = max(dot(rayDir, N), 0.0) * INV_PI;  // cosine-weighted approximation
@@ -3689,7 +3703,9 @@ void main() {
 
     // NRD G-buffers
     if (primaryHit) {
-        imageStore(normalRoughnessImg, pixel, NRD_PackNormalRoughness(primaryNormal, primaryRoughness));
+        imageStore(normalRoughnessImg, pixel, rrModeGlobal
+            ? vec4(normalize(primaryNormal), primaryRoughness)
+            : NRD_PackNormalRoughness(primaryNormal, primaryRoughness));
         imageStore(viewDepthImg, pixel, vec4(primaryViewZ, 0, 0, 0));
 
         // Per-object motion vectors: use previous-frame instance transform
@@ -3714,20 +3730,18 @@ void main() {
         float mvZ = prevViewZ - currViewZ;
         imageStore(motionVectorsImg, pixel, vec4(motionVector, mvZ, 0));
 
-        // Hit distances for denoiser (DLSS RR / NRD).
-        // Diffuse: use secondary bounce distance (geometry-stable, not noise-dependent).
-        // Specular: use primary hit distance (reflection at surface).
-        // Both are stable across frames (depend on geometry, not stochastic sampling).
-        float diffHitDist = secondaryHitDist > 0.0 ? secondaryHitDist : primaryHitDist;
-        float specHitDist = primaryHitDist;
-
-        // Demodulate diffuse for DLSS RR (separate albedo buffer is also passed).
-        // Floor albedo at 0.1 to prevent noise amplification on very dark surfaces.
-        vec3 albedo = max(primaryAlbedo, vec3(0.1));
-        vec3 demodDiffuse = diffuseRadiance / albedo;
-
-        imageStore(diffuseRadianceImg, pixel, NRD_PackRadiance(demodDiffuse, diffHitDist));
-        imageStore(specularRadianceImg, pixel, NRD_PackRadiance(specularRadiance, specHitDist));
+        // NGX reads distances, not packed NRD radiance. Zero means no
+        // hit for this lobe. Keep the original NRD attachments on its path.
+        if (rrModeGlobal) {
+            float d = clamp(secondaryHitDist, 0.0, 65504.0);
+            imageStore(diffuseRadianceImg, pixel, vec4(secondarySpecular ? 0.0 : d));
+            imageStore(specularRadianceImg, pixel, vec4(secondarySpecular ? d : 0.0));
+        } else {
+            float d = secondaryHitDist > 0.0 ? secondaryHitDist : primaryHitDist;
+            vec3 demod = diffuseRadiance / max(primaryAlbedo, vec3(0.1));
+            imageStore(diffuseRadianceImg, pixel, NRD_PackRadiance(demod, d));
+            imageStore(specularRadianceImg, pixel, NRD_PackRadiance(specularRadiance, primaryHitDist));
+        }
         // shadowableFraction: proportion of diffuse that should receive SIGMA shadow.
         // This includes direct sun + ambient (both are "sky-visible" light that gets
         // blocked by occluders). Only path-traced indirect GI is excluded since it
@@ -3738,7 +3752,7 @@ void main() {
             float shadowableLum = dot(directSunDiffuse + ambientDiffuse, vec3(0.2126, 0.7152, 0.0722));
             shadowableFraction = clamp(shadowableLum / totalDiffLum, 0.0, 1.0);
         }
-        imageStore(albedoBufferImg, pixel, vec4(primaryAlbedo, shadowableFraction));
+        imageStore(albedoBufferImg, pixel, vec4(rrModeGlobal ? primaryDiffuse : primaryAlbedo, shadowableFraction));
 
         // Specular motion vectors (reflection MV from bounce 1 hit)
         imageStore(specularMVImg, pixel, vec4(specularMV, 0, 0));
@@ -3746,13 +3760,7 @@ void main() {
         // Specular albedo (EnvBRDFApprox) for DLSS Ray Reconstruction
         {
             float NdotV = max(dot(primaryNormal, normalize((cam.viewInverse * vec4(0,0,0,1)).xyz - primaryWorldPos)), 0.001);
-            float f0_d = (1.5 - 1.0) / (1.5 + 1.0); // default IOR 1.5
-            f0_d = f0_d * f0_d;
-            vec3 F0 = mix(vec3(f0_d * 0.5 * 2.0), primaryAlbedo, clamp(primaryRoughness, 0.0, 1.0) > 0.99 ? 0.0 : 0.0);
-            // For metals, F0 = baseColor. For dielectrics, F0 = 0.04 (standard)
-            float metallic = 0.0; // TODO: store metallic in G-buffer for accurate F0
-            F0 = mix(vec3(0.04), primaryAlbedo, metallic);
-            vec3 specAlbedo = EnvBRDFApprox(F0, primaryRoughness, NdotV);
+            vec3 specAlbedo = EnvBRDFApprox(primaryF0, primaryRoughness, min(NdotV, 1.0));
             imageStore(specularAlbedoImg, pixel, vec4(specAlbedo, 0.0));
         }
 
@@ -3763,7 +3771,8 @@ void main() {
         imageStore(hairVImg, pixel, vec4(primaryHairV, 0, 0, 0));
     } else {
         // Sky miss: write defaults for NRD
-        imageStore(normalRoughnessImg, pixel, NRD_PackNormalRoughness(vec3(0, 0, 1), 1.0));
+        imageStore(normalRoughnessImg, pixel, rrModeGlobal
+            ? vec4(0, 0, 1, 1) : NRD_PackNormalRoughness(vec3(0, 0, 1), 1.0));
         imageStore(viewDepthImg, pixel, vec4(1e7, 0, 0, 0));
 
         // Sky motion vectors: use a virtual point far along the ray direction.
@@ -3870,6 +3879,9 @@ void main() {
         color += (bn - 0.5) * 0.8 / 255.0;
     }
 
+    // A single non-finite pixel can contaminate neighboring DLSS history.
+    if (any(isnan(color)) || any(isinf(color))) color = vec3(0);
+    color = clamp(color, vec3(0), vec3(65504));
     // Final output to display image
     imageStore(image, pixel, vec4(color, 1.0));
 }
